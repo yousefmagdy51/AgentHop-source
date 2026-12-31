@@ -1,0 +1,14 @@
+[package]
+name = "agenthop"
+version = "0.3.0"
+edition = "2021"
+description = "Agent-agnostic local proxy daemon: route any AI coding agent through Direct / WARP / custom upstream lanes."
+license = "MIT"
+
+[dependencies]
+# Intentionally empty: stdlib only, so the project builds offline with zero downloads.
+
+[profile.release]
+strip = true
+lto = true
+opt-level = 3

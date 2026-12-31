@@ -1,0 +1,273 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>AgentHop — Dashboard</title>
+<style>
+  :root{
+    --bg:#0a0f1c; --panel:#111a2e; --panel2:#0d1526; --line:#1e2b47;
+    --txt:#e8eefc; --muted:#8ea0c2; --accent:#22d3ee; --accent2:#818cf8;
+    --ok:#34d399; --warn:#fbbf24; --bad:#f87171; --radius:14px;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;background:radial-gradient(1100px 550px at 85% -10%,#16264a 0%,var(--bg) 55%);color:var(--txt);
+    font:15px/1.5 "Segoe UI",system-ui,-apple-system,Roboto,Helvetica,Arial,sans-serif;min-height:100vh}
+  header{display:flex;align-items:center;gap:14px;padding:20px 28px;border-bottom:1px solid var(--line)}
+  .logo{width:40px;height:40px;border-radius:11px;background:linear-gradient(135deg,var(--accent),var(--accent2));
+    display:grid;place-items:center;font-weight:800;color:#06121f;font-size:19px;box-shadow:0 6px 22px rgba(34,211,238,.35)}
+  h1{font-size:19px;margin:0;letter-spacing:.2px}
+  .sub{color:var(--muted);font-size:12.5px}
+  .pill{margin-left:auto;display:flex;align-items:center;gap:8px;border:1px solid var(--line);background:var(--panel2);
+    padding:7px 13px;border-radius:999px;font-size:13px}
+  .dot{width:9px;height:9px;border-radius:50%;background:var(--ok);box-shadow:0 0 10px var(--ok)}
+  main{max-width:1080px;margin:0 auto;padding:24px 20px 44px}
+  .grid{display:grid;grid-template-columns:1fr 1fr;gap:16px}
+  @media (max-width:780px){.grid{grid-template-columns:1fr}}
+  .card{background:linear-gradient(180deg,var(--panel),var(--panel2));border:1px solid var(--line);
+    border-radius:var(--radius);padding:18px 20px}
+  .card h2{margin:0 0 4px;font-size:15px;letter-spacing:.4px;text-transform:uppercase;color:var(--muted)}
+  .hint{color:var(--muted);font-size:12.5px;margin:0 0 12px}
+  .endpoint{display:flex;align-items:center;gap:10px;background:#0a1222;border:1px solid var(--line);
+    border-radius:10px;padding:9px 12px;margin:8px 0;font-family:Consolas,monospace;font-size:13.5px}
+  .endpoint .tag{color:var(--accent);font-weight:700;min-width:64px}
+  .endpoint button,.btn{margin-left:auto;background:#1b2a4a;color:var(--txt);border:1px solid var(--line);
+    border-radius:8px;padding:6px 12px;cursor:pointer;font-size:13px}
+  .endpoint button:hover,.btn:hover{background:#24365e}
+  .btn.primary{background:linear-gradient(135deg,var(--accent),var(--accent2));color:#06121f;border:none;font-weight:700}
+  .btn.primary:disabled{opacity:.45;cursor:wait}
+  .row{display:flex;gap:10px;flex-wrap:wrap;align-items:center;margin-top:12px}
+  table{width:100%;border-collapse:collapse;font-size:13.5px}
+  th{color:var(--muted);text-align:left;font-weight:600;padding:6px 8px;border-bottom:1px solid var(--line)}
+  td{padding:8px;border-bottom:1px solid #16223c;font-family:Consolas,monospace}
+  .badge{font-size:11.5px;font-weight:700;padding:2px 9px;border-radius:999px;border:1px solid var(--line)}
+  .badge.ok{color:var(--ok);border-color:var(--ok)} .badge.bad{color:var(--bad);border-color:var(--bad)}
+  .badge.idle{color:var(--muted)}
+  .switch{position:relative;width:48px;height:26px;flex:none}
+  .switch input{opacity:0;width:0;height:0}
+  .track{position:absolute;inset:0;background:#26365a;border-radius:999px;cursor:pointer;transition:.2s}
+  .track:before{content:"";position:absolute;width:20px;height:20px;left:3px;top:3px;border-radius:50%;background:#cbd5f5;transition:.2s}
+  .switch input:checked + .track{background:var(--ok)}
+  .switch input:checked + .track:before{transform:translateX(22px);background:#06251b}
+  #events{list-style:none;margin:0;padding:0;max-height:300px;overflow:auto}
+  #events li{display:flex;gap:10px;padding:7px 2px;border-bottom:1px solid #16223c;font-size:13px;align-items:baseline}
+  #events time{color:var(--muted);font-family:Consolas,monospace;font-size:12px;flex:none}
+  .kind{flex:none;font-size:10.5px;font-weight:800;letter-spacing:.5px;padding:1px 7px;border-radius:5px;text-transform:uppercase}
+  .kind.limit{background:#3b1d2e;color:#fda4af}.kind.hop{background:#12303d;color:var(--accent)}
+  .kind.ok{background:#0e2f26;color:var(--ok)}.kind.error{background:#3b1d1d;color:var(--bad)}
+  .kind.guard,.kind.resume,.kind.unlock{background:#1d2a4a;color:#a5b4fc}
+  .kind.vpn{background:#12283d;color:#7dd3fc}
+  .tabs{display:flex;gap:6px;margin-bottom:10px}
+  .tabs button{background:transparent;color:var(--muted);border:1px solid var(--line);border-radius:8px;padding:5px 12px;cursor:pointer;font-size:13px}
+  .tabs button.on{background:#1b2a4a;color:var(--txt)}
+  pre{margin:0;background:#0a1222;border:1px solid var(--line);border-radius:10px;padding:12px 14px;
+    font-size:13px;overflow:auto;color:#bfe9ff}
+  .kv{display:grid;grid-template-columns:150px 1fr;gap:6px 12px;font-size:13.5px}
+  .kv dt{color:var(--muted)} .kv dd{margin:0;font-family:Consolas,monospace}
+  .ar{direction:rtl;text-align:right;color:#9db4dd;font-size:13px;line-height:1.7;margin:2px 0 10px}
+  .ar.small{font-size:12.5px;margin-top:8px}
+  footer{color:var(--muted);font-size:12.5px;text-align:center;margin-top:22px}
+  .wide{grid-column:1/-1}
+</style>
+</head>
+<body>
+<header>
+  <div class="logo">A</div>
+  <div>
+    <h1>AgentHop</h1>
+    <div class="sub">Agent-agnostic proxy daemon — routing, WARP lanes &amp; free-limit guard</div>
+    <div class="sub" dir="rtl" lang="ar" style="text-align:right">برنامج بيوجّه اتصال كل البرامج والوكلاء (زي أوبن كود) من خلاله، ويراقب حد الاستخدام المجاني ويجدّد العنوان تلقائيًا</div>
+  </div>
+  <div class="pill"><span class="dot"></span><span id="daemon-state">daemon online</span></div>
+</header>
+<main>
+  <div class="grid">
+    <section class="card">
+      <h2>Proxy endpoints</h2>
+      <p class="ar" lang="ar">نقاط الاتصال المحلية: دي العناوين اللي البرامج التانية بتتصل بيها عشان نتّها تعدي من برنامجنا. الـHTTP للبرامج العادية، والـSOCKS5 للمتصفحات وبعض الأدوات، وEnv value دي القيمة اللي بتتحط في متغيرات البيئة. زرار Copy بينسخ العنوان.</p>
+      <p class="hint">Point any agent (OpenCode, Claude Code, Codex, Cursor, curl, git…) at these via env vars.</p>
+      <div class="endpoint"><span class="tag">HTTP</span><span id="ep-http">…</span><button data-copy="ep-http">Copy</button></div>
+      <div class="endpoint"><span class="tag">SOCKS5</span><span id="ep-socks">…</span><button data-copy="ep-socks">Copy</button></div>
+      <div class="endpoint"><span class="tag">Env value</span><span id="ep-env">…</span><button data-copy="ep-env">Copy</button></div>
+    </section>
+
+    <section class="card">
+      <h2>Actions</h2>
+      <p class="ar" lang="ar">إجراءات سريعة: زرار Hop بيغيّر عنوان الإنترنت بتاعك لعنوان جديد عن طريق WARP — وده اللي بيصفّر عدّاد الحد المجاني. وProbe بيجرّب كل مسار ويقولك شغال ولا لا. ومفتاح الجارد تحت بيشغّل المراقبة التلقائية اللي بتعمل كل ده لوحدها.</p>
+      <p class="hint">Hop rotates the WARP egress identity (new IPv6 /64) through the warp lane.</p>
+      <div class="row" style="margin-top:0">
+        <button class="btn primary" id="btn-hop" title="غيّر عنوان الإنترنت بتاعك لعنوان جديد عن طريق WARP">Hop to new address</button>
+        <button class="btn" id="btn-probe" title="جرّب كل مسار وقولنا شغال ولا لا">Probe lanes</button>
+      </div>
+      <p class="hint" id="hop-status" style="margin:10px 0 0">Hop status: idle</p>
+      <p class="ar small" lang="ar">السطر ده بيقولك حالة آخر تغيير عنوان حصل: نجح ولا لسه شغال ولا فشل.</p>
+      <div class="row">
+        <label class="switch"><input type="checkbox" id="guard-toggle"><span class="track"></span></label>
+        <span>Free-limit guard <span class="hint">(watch OpenCode, hop + auto-continue)</span></span>
+        <div class="ar small" lang="ar" style="flex-basis:100%">الجارد = الحارس: بيراقب أوبن كود على طول، وأول ما الحد المجاني يخلص بيغيّر العنوان ويرسل «استمر» للشات من نفسه. شغّله وخليك مطمّن.</div>
+      </div>
+    </section>
+
+    <section class="card wide" id="vpn-card">
+      <h2>VPN (WARP)</h2>
+      <p class="ar" lang="ar">الـVPN هنا هو Cloudflare WARP — هو اللي بيغيّر عنوان الإنترنت بتاعك لعنوان جديد عشان الحد المجاني يتجدّد، ومن غيره الجارد مش هيقدر يجدّد. البرنامج بيتأكد لوحده إن الخدمة شغالة والتسجيل موجود والاتصال تمام وبورت الخروج مفتوح، ولو أي حاجة وقعت بيصلّحها بنفسه. زرار «Ensure VPN» بيجبره يتأكد ويتصل حالًا.</p>
+      <p class="hint">The VPN (Cloudflare WARP) is required for hopping. Live health below; “Ensure VPN” repairs service, registration, tunnel and SOCKS port.</p>
+      <dl class="kv">
+        <dt>WARP client</dt><dd id="vpn-cli">…</dd>
+        <dt>Windows service</dt><dd id="vpn-svc">…</dd>
+        <dt>Tunnel</dt><dd id="vpn-tunnel">…</dd>
+        <dt>SOCKS lane</dt><dd id="vpn-socks">…</dd>
+        <dt>WARP says</dt><dd id="vpn-detail">…</dd>
+      </dl>
+      <div class="row">
+        <button class="btn primary" id="btn-vpn" title="يتأكد إن VPN شغال ومتصل ويصلّحه لو فيه مشكلة">Ensure VPN</button>
+        <span class="hint" id="vpn-msg" style="margin:0"></span>
+      </div>
+    </section>
+
+    <section class="card wide">
+      <h2>Lanes &amp; routing</h2>
+      <p class="ar" lang="ar">المسارات (Lanes): كل مسار طريق خروج للنت — مباشر، أو عن طريق WARP، أو عن طريق بروكسي خارجي من عندك. الجدول بيوريك كل مسار وحالته، وقايمة الروتس تحتها بتقول أي موقع أو دومين هيطلع من أي مسار.</p>
+      <p class="hint" id="lane-summary">…</p>
+      <table>
+        <thead><tr><th title="اسم المسار">Lane</th><th title="نوع المسار: مباشر أو SOCKS5 أو HTTP">Type</th><th title="عنوان البروكسي الخارجي اللي بيعدي منه، لو موجود">Upstream</th><th title="نتيجة آخر تجربة للمسار: شغال ولا واقع">Probe</th></tr></thead>
+        <tbody id="lanes"><tr><td colspan="4" style="color:var(--muted)">Loading…</td></tr></tbody>
+      </table>
+      <dl class="kv" id="routes" style="margin-top:12px"></dl>
+    </section>
+
+    <section class="card wide">
+      <h2>Live connections</h2>
+      <p class="ar" lang="ar">الاتصالات اللي عدت من البروكسي فعلًا: كل سطر بيوريك الدومين والمسار اللي طلع منه وعدد المرات وآخر مرة. كده تعرف على طول أنهي برنامج بيعدي من عندنا وأنهي لا — لو برنامج مش ظاهر هنا يبقى مش بيقرأ إعدادات البروكسي.</p>
+      <p class="hint">Every successful dial through the proxy, aggregated per host (newest first).</p>
+      <table>
+        <thead><tr><th title="الدومين والبورت اللي البرنامج اتصل بيه">Host</th><th title="المسار اللي طلع منه">Lane</th><th title="عدد مرات الاتصال">Times</th><th title="آخر مرة اتصل">Last seen</th></tr></thead>
+        <tbody id="conns"><tr><td colspan="4" style="color:var(--muted)">No connections yet through this proxy.</td></tr></tbody>
+      </table>
+    </section>
+
+    <section class="card">
+      <h2>Activity</h2>
+      <p class="ar" lang="ar">سجل النشاط: كل اللي بيحصل هنا بالترتيب — اكتشاف وصول الحد، تغيير العنوان، فتح قفل الشات، وإرسال «استمر». الأحدث فوق.</p>
+      <p class="hint">Guard, hops and resume events (newest first).</p>
+      <ul id="events"><li style="color:var(--muted)">No events yet.</li></ul>
+    </section>
+
+    <section class="card">
+      <h2>Connect an agent</h2>
+      <p class="ar" lang="ar">ربط أي برنامج أو وكيل: انسخ الأسطر اللي تحت والصقها في الترمينال قبل ما تشغّل البرنامج، وهو كده هيعدي من عندنا. اختار حسب نوع الترمينال عندك: PowerShell أو Bash أو cmd. أو ثبّتها على طول بأمر التثبيت الدائم المكتوب تحت.</p>
+      <p class="hint">Run this in your shell before launching the agent — or persist it with <code>agenthop env set-windows</code>.</p>
+      <div class="tabs">
+        <button data-shell="powershell" class="on">PowerShell</button>
+        <button data-shell="bash">Bash</button>
+        <button data-shell="cmd">cmd</button>
+      </div>
+      <pre id="env-snippet">…</pre>
+      <div class="row"><button class="btn" id="btn-copy-env" title="انسخ أسطر الربط دي والصقها في الترمينال قبل تشغيل البرنامج">Copy snippet</button></div>
+    </section>
+  </div>
+  <footer>AgentHop v0.3.0 · loopback only · never modifies agent chats or history</footer>
+  <p class="ar" lang="ar" style="text-align:center">البرنامج شغال على جهازك بس ومحدش من بره يقدر يتصل بيه، وبيشتغل في الخلفية من غير ما يعدّل أي شات أو تاريخ محادثات عندك.</p>
+</main>
+<script>
+const $ = id => document.getElementById(id);
+let cfg = null, shell = 'powershell';
+const snippets = () => {
+  const h = 'http://' + cfg.listen, s = 'socks5://' + cfg.socks_listen, n = 'localhost,127.0.0.1,::1';
+  return {
+    powershell: `$env:HTTPS_PROXY = "${h}"\n$env:HTTP_PROXY  = "${h}"\n$env:ALL_PROXY   = "${s}"\n$env:NO_PROXY    = "${n}"`,
+    bash: `export HTTPS_PROXY="${h}"\nexport HTTP_PROXY="${h}"\nexport ALL_PROXY="${s}"\nexport NO_PROXY="${n}"`,
+    cmd: `set "HTTPS_PROXY=${h}"\nset "HTTP_PROXY=${h}"\nset "ALL_PROXY=${s}"\nset "NO_PROXY=${n}"`
+  }[shell];
+};
+function renderEnv(){ $('env-snippet').textContent = snippets(); }
+async function loadStatus(){
+  try{
+    cfg = await (await fetch('/api/status')).json();
+  }catch(e){ $('daemon-state').textContent = 'unreachable'; return; }
+  $('ep-http').textContent = 'http://' + cfg.listen;
+  $('ep-socks').textContent = 'socks5://' + cfg.socks_listen;
+  $('ep-env').textContent = 'http://' + cfg.listen;
+  $('lane-summary').textContent = `Default lane: ${cfg.default_lane} · probe target: ${cfg.probe} · hop limit: ${cfg.max_hops_per_hour}/h · cooldown: ${cfg.hop_cooldown_secs}s`;
+  $('guard-toggle').checked = !!cfg.guard_on;
+  $('lanes').innerHTML = cfg.lanes.map(l =>
+    `<tr><td>${esc(l.name)}</td><td>${esc(l.kind)}</td><td>${esc(l.addr) || '—'}${l.username ? ' (auth)' : ''}</td>
+     <td><span class="badge idle" id="probe-${esc(l.name)}">not probed</span></td></tr>`).join('');
+  $('routes').innerHTML = cfg.routes.length
+    ? cfg.routes.map(r => `<dt>${esc(r.pattern)}</dt><dd>→ ${esc(r.lane)}</dd>`).join('')
+    : '<dt>routes</dt><dd>none — default lane for everything</dd>';
+  renderEnv();
+}
+async function probe(){
+  $('btn-probe').disabled = true;
+  try{
+    const lanes = await (await fetch('/api/probe')).json();
+    for(const l of lanes){
+      const el = document.getElementById('probe-' + l.name);
+      if(el){ el.className = 'badge ' + (l.ok ? 'ok' : 'bad'); el.textContent = l.ok ? `OK ${l.ms}ms` : 'FAIL'; el.title = l.error || ''; }
+    }
+  }finally{ $('btn-probe').disabled = false; }
+}
+const esc = s => String(s).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+const badge = (ok, yes, no) => ok ? `<span class="badge ok">${yes}</span>` : `<span class="badge bad">${no}</span>`;
+function renderVpn(v){
+  $('vpn-cli').innerHTML = badge(v.cli_found, 'found', 'missing');
+  $('vpn-svc').innerHTML = badge(v.service_running, 'running', 'stopped');
+  $('vpn-tunnel').innerHTML = badge(v.connected, 'connected', 'disconnected');
+  $('vpn-socks').innerHTML = `${esc(v.socks_addr)} ${badge(v.socks_open, 'open', 'closed')}`;
+  $('vpn-detail').textContent = v.detail || '—';
+}
+async function pollVpn(){
+  try{ renderVpn(await (await fetch('/api/vpn')).json()); }catch(e){}
+}
+async function pollEvents(){
+  try{
+    const conns = await (await fetch('/api/connections')).json();
+    $('conns').innerHTML = conns.length ? conns.slice(0,60).map(c =>
+      `<tr><td>${esc(c.host)}</td><td><span class="badge ${c.lane==='direct'?'idle':'ok'}">${esc(c.lane)}</span></td><td>${c.count}</td><td>${esc(c.last)}</td></tr>`).join('')
+      : '<tr><td colspan="4" style="color:var(--muted)">No connections yet through this proxy.</td></tr>';
+    const evs = await (await fetch('/api/events')).json();
+    $('events').innerHTML = evs.length ? evs.map(e =>
+      `<li><time>${esc(e.time)}</time><span class="kind ${esc(e.kind)}">${esc(e.kind)}</span><span>${esc(e.message)}</span></li>`).join('')
+      : '<li style="color:var(--muted)">No events yet.</li>';
+    const hs = await (await fetch('/api/hop')).json();
+    $('hop-status').textContent = 'Hop status: ' + (hs.in_progress ? 'running…' : hs.status);
+    $('btn-hop').disabled = !!hs.in_progress;
+    await pollVpn();
+  }catch(e){}
+}
+document.querySelectorAll('[data-copy]').forEach(b => b.onclick = () => {
+  navigator.clipboard.writeText($(b.dataset.copy).textContent);
+  b.textContent = 'Copied'; setTimeout(() => b.textContent = 'Copy', 1200);
+});
+document.querySelectorAll('.tabs button').forEach(b => b.onclick = () => {
+  shell = b.dataset.shell;
+  document.querySelectorAll('.tabs button').forEach(x => x.classList.toggle('on', x === b));
+  renderEnv();
+});
+$('btn-copy-env').onclick = () => navigator.clipboard.writeText(snippets());
+$('btn-probe').onclick = probe;
+$('btn-hop').onclick = async () => {
+  if(!confirm('Rotate the WARP egress address now?')) return;
+  await fetch('/api/hop', {method:'POST'}); pollEvents();
+};
+$('btn-vpn').onclick = async () => {
+  const b = $('btn-vpn'); b.disabled = true; $('vpn-msg').textContent = 'Checking and repairing VPN…';
+  try{
+    const r = await (await fetch('/api/vpn', {method:'POST'})).json();
+    $('vpn-msg').textContent = r.ok ? 'VPN ready ✓' : ('VPN problem: ' + r.message);
+    if(r.status) renderVpn(r.status);
+    pollEvents();
+  }catch(e){ $('vpn-msg').textContent = 'request failed'; }
+  finally{ b.disabled = false; }
+};
+$('guard-toggle').onchange = async e => {
+  const r = await (await fetch('/api/guard', {method:'POST', headers:{'Content-Type':'application/json'},
+    body: JSON.stringify({enabled: e.target.checked})})).json();
+  e.target.checked = !!r.guard_on;
+};
+loadStatus().then(probe);
+setInterval(pollEvents, 2000); pollEvents();
+</script>
+</body>
+</html>
