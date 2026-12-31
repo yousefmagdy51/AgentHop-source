@@ -24,14 +24,22 @@ WARP and everything else direct, with automatic fallback.
 
 ---
 
-## Quick start (Windows 10/11 x64)
+## Quick start (Windows 10 & 11)
 
 **Requirements**
 
-- Windows 10/11 x64
+- **Any Windows 10 or Windows 11 PC** — 64-bit (x64) or 32-bit (x86), home or
+  business editions, LTSC, and ARM64 devices (via Windows' built-in emulation).
+  No Visual C++ redistributable, no `sqlite3.exe` and no Python are needed:
+  the exes statically link the C runtime and use Windows' built-in SQLite
+  (`winsqlite3.dll`) for OpenCode's database.
 - [Cloudflare WARP](https://1.1.1.1/) installed (free) — this is the VPN that
   makes hopping possible. You do **not** have to connect it manually: AgentHop
   puts it in proxy mode, connects, and repairs it automatically.
+  *Note:* Cloudflare ships WARP for 64-bit Windows only. On 32-bit Windows the
+  proxy, routing, dashboard and configurable lanes all work, but WARP hopping
+  is unavailable — add any other SOCKS5/HTTP VPN as a lane in `agenthop.conf`
+  instead.
 - [OpenCode](https://opencode.ai/) desktop installed — only needed for the
   automatic free-limit guard (proxy routing works without it).
 
@@ -40,7 +48,9 @@ WARP and everything else direct, with automatic fallback.
 1. Download this repository (green **Code → Download ZIP**) or the release ZIP
    from the **Releases** page, and extract it to any folder.
 2. Double-click **`Start-AgentHop.bat`** (or run `.\start-agenthop.ps1` in
-   PowerShell). The daemon starts in the background and the dashboard opens at
+   PowerShell). It picks the right build for your Windows automatically —
+   `agenthop.exe` (64-bit) or `agenthop-x86.exe` (32-bit / ARM64) — starts the
+   daemon in the background and opens the dashboard at
    <http://127.0.0.1:18082>.
 3. Point your agent at AgentHop (see below).
 4. Leave it running. When an OpenCode chat hits the free limit, the guard
@@ -51,10 +61,12 @@ WARP and everything else direct, with automatic fallback.
 
 ```powershell
 .\agenthop.exe status    # daemon + lane probes (direct / warp)
-.\agenthop.exe doctor    # full health check incl. VPN (WARP) + opencode CLI
+.\agenthop.exe doctor    # full health check incl. VPN (WARP), OpenCode, SQLite backend
 .\agenthop.exe vpn       # VPN (WARP) status; `vpn ensure` repairs & connects
 .\agenthop.exe down      # stop the daemon
 ```
+
+On 32-bit Windows use `.\agenthop-x86.exe` for the same commands.
 
 ### Point an agent at AgentHop
 
@@ -108,6 +120,30 @@ and Antigravity/Google limits are tied to the account, not the IP — hopping
 changes the egress route there, it does not reset their quota.
 
 ---
+
+## v0.4.0 — Runs on every Windows 10 & 11
+
+- **No runtime prerequisites** — both exes statically link the MSVC C runtime
+  (no `VCRUNTIME140.dll` / Visual C++ redistributable to install) and import
+  only DLLs that ship with Windows.
+- **64-bit + 32-bit builds** — `agenthop.exe` (x64) and `agenthop-x86.exe`
+  (x86 for 32-bit Windows 10 and Windows on ARM). `Start-AgentHop.bat` /
+  `start-agenthop.ps1` detect the OS architecture and launch the right one.
+- **Built-in SQLite** — OpenCode's database is read/written through Windows'
+  own `winsqlite3.dll` (loaded at runtime) instead of shelling out to
+  `sqlite3.exe` or Python; those two stay as automatic fallbacks.
+- **Works without `curl.exe`** — Windows 10 builds before 1803 have no curl;
+  the hop egress check now falls back to a built-in HTTP-over-SOCKS5 request.
+  `curl`, `warp-cli` and the OpenCode CLI are also located in more standard
+  places (`ProgramW6432`, Sysnative/SysWOW64, PATH, versioned Rune folders).
+- **Safer daemon control** — the PID file is verified against the real process
+  image before `status`/`down` trust it (a recycled PID is never killed), and
+  an install folder that is not writable (e.g. `Program Files`) automatically
+  keeps its data in `%LOCALAPPDATA%\agenthop` instead.
+- **Smaller fixes** — direct lanes accept IPv6 literal hosts, `vpn` output uses
+  plain ASCII separators, `doctor` reports build architecture, SQLite backend,
+  OpenCode DB path and curl location, and `build.ps1` builds + tests both
+  architectures without ever stopping or starting a running AgentHop.
 
 ## v0.3.0 — VPN self-healing, batched guard & VPN dashboard card
 
@@ -187,19 +223,26 @@ type=socks5
 addr=127.0.0.1:40000
 ```
 
-Home dir (pid, log, last-hop) is `data\` next to the exe; override with
+Home dir (pid, log, last-hop) is `data\` next to the exe (if that folder is
+read-only, `%LOCALAPPDATA%\agenthop` is used instead); override with
 `AGENTHOP_HOME`. Config lookup: `--config`, `./agenthop.conf`, next to the exe,
 then `%LOCALAPPDATA%\agenthop\agenthop.conf`.
 
 ## Build (zero downloads)
 
-Pure Rust **stdlib** — no crates, no registry access needed:
+Pure Rust **stdlib** — no crates, no registry access needed. Both builds
+statically link the C runtime (see `.cargo/config.toml`):
 
 ```powershell
-.\build.ps1            # cargo test + cargo build --release + deploy + restart
+rustup target add i686-pc-windows-msvc   # once, for the 32-bit build
+.\build.ps1                              # tests + builds x64 and x86, copies both exes here
 # or manually:
-cargo build --release  # output: target\release\agenthop.exe (~690 KB, LTO+strip)
+cargo build --release --target x86_64-pc-windows-msvc   # -> target\x86_64-pc-windows-msvc\release\agenthop.exe (~830 KB)
+cargo build --release --target i686-pc-windows-msvc     # -> target\i686-pc-windows-msvc\release\agenthop.exe (~690 KB)
 ```
+
+The script never stops or starts an AgentHop process; stop a running daemon
+from this folder manually if it is locking the exe.
 
 ## Usage
 
@@ -227,13 +270,15 @@ agenthop init                      write example config to the home dir
 | `src/proxy.rs` | HTTP CONNECT/plain-HTTP + SOCKS5 servers, lane dialing + fallback, tunneling |
 | `src/socks.rs` | SOCKS5 client handshake (upstream lanes), base64 |
 | `src/warp.rs` | WARP hop, egress /64 verification, VPN health & self-healing |
-| `src/db.rs` | OpenCode DB stuck-chat detection + drafts lock cleanup |
+| `src/db.rs` | OpenCode DB stuck-chat detection + drafts lock cleanup (winsqlite3.dll, fallback sqlite3/Python) |
 | `src/guard.rs` | Guard loop: detect → hop → unlock → continue → verify |
 | `src/dashboard.rs` / `src/dashboard.html` | Embedded web dashboard + JSON API |
 | `src/state.rs` | Shared state, activity events, live connection log |
-| `build.ps1` | Offline test + build + deploy + restart |
-| `Start-AgentHop.bat` / `start-agenthop.ps1` | One-click start + open dashboard |
+| `build.ps1` | Offline test + build + deploy for x64 and x86 (never restarts AgentHop) |
+| `.cargo/config.toml` | Static C runtime flags (no VC++ redistributable needed) |
+| `Start-AgentHop.bat` / `start-agenthop.ps1` | One-click launcher: picks x64/x86 build, starts daemon, opens dashboard |
 | `agenthop.exe` | Prebuilt release binary (Windows x64) |
+| `agenthop-x86.exe` | Prebuilt release binary (Windows x86 — 32-bit Windows 10, Windows on ARM) |
 
 ## Roadmap
 

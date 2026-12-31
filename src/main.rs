@@ -13,7 +13,24 @@ use std::net::TcpStream;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
-pub(crate) const VERSION: &str = "0.3.0";
+pub(crate) const VERSION: &str = "0.4.0";
+
+/// True when `dir` can be created and written to (works on read-only or
+/// protected folders such as Program Files, where the portable layout cannot
+/// keep its data folder).
+fn dir_writable(dir: &std::path::Path) -> bool {
+    if std::fs::create_dir_all(dir).is_err() {
+        return false;
+    }
+    let probe = dir.join(format!(".agenthop-write-test-{}", std::process::id()));
+    match std::fs::OpenOptions::new().write(true).create_new(true).open(&probe) {
+        Ok(_) => {
+            let _ = std::fs::remove_file(&probe);
+            true
+        }
+        Err(_) => false,
+    }
+}
 
 pub(crate) fn agenthop_home() -> PathBuf {
     if let Ok(h) = std::env::var("AGENTHOP_HOME") {
@@ -21,11 +38,16 @@ pub(crate) fn agenthop_home() -> PathBuf {
     }
     // Portable default: if the exe sits next to an agenthop.conf, keep the
     // program's data (pid/log) in a `data` folder beside the exe — the whole
-    // install stays self-contained wherever it lives.
+    // install stays self-contained wherever it lives. If that folder is not
+    // writable (e.g. extracted under Program Files), fall back to the user's
+    // local app data.
     if let Ok(exe) = std::env::current_exe() {
         if let Some(dir) = exe.parent() {
             if dir.join("agenthop.conf").exists() {
-                return dir.join("data");
+                let portable = dir.join("data");
+                if dir_writable(&portable) {
+                    return portable;
+                }
             }
         }
     }
@@ -225,6 +247,13 @@ fn cmd_down() -> i32 {
         println!("agenthop is not running (no pid file)");
         return 0;
     };
+    if !pid_alive() {
+        // Stale pid file (or the PID now belongs to an unrelated program):
+        // never kill a process that is not AgentHop.
+        println!("agenthop is not running (stale pid file removed)");
+        let _ = std::fs::remove_file(pid_file());
+        return 0;
+    }
     #[cfg(windows)]
     {
         let st = std::process::Command::new("taskkill")
@@ -253,20 +282,46 @@ fn read_pid() -> Option<u32> {
     std::fs::read_to_string(pid_file()).ok()?.trim().parse().ok()
 }
 
+/// Image name of `pid` via `tasklist` in CSV mode (same column layout in
+/// every Windows display language). Returns None when no such process exists.
+#[cfg(windows)]
+fn process_name_for_pid(pid: u32) -> Option<String> {
+    let out = std::process::Command::new("tasklist")
+        .args(["/FI", &format!("PID eq {pid}"), "/FO", "CSV", "/NH"])
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .output()
+        .ok()?;
+    let text = String::from_utf8_lossy(&out.stdout);
+    for line in text.lines() {
+        let line = line.trim();
+        if !line.starts_with('"') {
+            continue; // localized "INFO: no tasks..." line
+        }
+        // "image","pid","session name","session#","mem usage"
+        let mut cols = line.split("\",\"");
+        let image = cols.next()?.trim_matches('"').to_string();
+        let pid_col = cols.next()?.trim().to_string();
+        if pid_col == pid.to_string() {
+            return Some(image);
+        }
+    }
+    None
+}
+
 fn pid_alive() -> bool {
     let Some(pid) = read_pid() else { return false };
     #[cfg(windows)]
     {
-        std::process::Command::new("tasklist")
-            .args(["/FI", &format!("PID eq {pid}"), "/NH"])
-            .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::null())
-            .output()
-            .map(|o| {
-                let s = String::from_utf8_lossy(&o.stdout);
-                s.lines().any(|l| l.trim_start().split_whitespace().nth(1) == Some(pid.to_string().as_str()))
-            })
-            .unwrap_or(false)
+        // Only trust the pid file when that PID is still an AgentHop exe
+        // (agenthop.exe or agenthop-x86.exe); a recycled PID must not count.
+        match process_name_for_pid(pid) {
+            Some(name) => {
+                let n = name.to_ascii_lowercase();
+                n.starts_with("agenthop") && n.ends_with(".exe")
+            }
+            None => false,
+        }
     }
     #[cfg(not(windows))]
     {
@@ -348,9 +403,24 @@ fn cmd_status(cfg: &Config) -> i32 {
 fn cmd_doctor(cfg: &Config) -> i32 {
     let mut code = cmd_status(cfg);
     println!("doctor checks:");
+    println!(
+        "  build        : v{} {} ({} bit) — Windows 10 / 11",
+        VERSION,
+        std::env::consts::ARCH,
+        usize::BITS
+    );
     match db::find_opencode_exe() {
         Some(p) => println!("  opencode cli : {} (auto-continue available)", p.display()),
         None => println!("  opencode cli : NOT FOUND (guard cannot auto-send continue)"),
+    }
+    match db::opencode_db_path() {
+        Some(p) => println!("  opencode db  : {}", p.display()),
+        None => println!("  opencode db  : NOT FOUND (guard has no database to watch yet)"),
+    }
+    println!("  sqlite       : {}", db::sqlite_backend_name());
+    match warp::find_curl() {
+        Some(p) => println!("  curl (egress): {p}"),
+        None => println!("  curl (egress): not found — using the built-in HTTP check"),
     }
     // VPN (Cloudflare WARP) status — the VPN required for hopping.
     if cfg.lane("warp").is_some() {
@@ -595,7 +665,7 @@ fn open_browser(url: &str) {
     // installed (e.g. Edge removed), so try well-known browser binaries
     // explicitly first and only then fall back to the shell association.
     let mut candidates: Vec<PathBuf> = Vec::new();
-    for root in ["ProgramFiles", "ProgramFiles(x86)"].iter().filter_map(|k| std::env::var(k).ok()) {
+    for root in ["ProgramW6432", "ProgramFiles", "ProgramFiles(x86)"].iter().filter_map(|k| std::env::var(k).ok()) {
         let r = PathBuf::from(root);
         candidates.push(r.join("Google").join("Chrome").join("Application").join("chrome.exe"));
         candidates.push(r.join("Microsoft").join("Edge").join("Application").join("msedge.exe"));

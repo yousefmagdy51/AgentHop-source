@@ -26,12 +26,21 @@ fn connect_timeout(addr: &str, timeout: Duration) -> io::Result<TcpStream> {
     Err(last_err.unwrap_or_else(|| io::Error::new(io::ErrorKind::AddrNotAvailable, "no address")))
 }
 
+/// "host:port" for dialing; IPv6 literals need brackets.
+fn host_port(host: &str, port: u16) -> String {
+    if host.contains(':') && !host.starts_with('[') {
+        format!("[{host}]:{port}")
+    } else {
+        format!("{host}:{port}")
+    }
+}
+
 fn dial_lane_once(lane_name: &str, cfg: &Config, host: &str, port: u16) -> io::Result<TcpStream> {
     let lane = cfg
         .lane(lane_name)
         .ok_or_else(|| socks::io_err(&format!("unknown lane '{lane_name}'")))?;
     match lane.kind {
-        LaneKind::Direct => connect_timeout(&format!("{host}:{port}"), DIAL_TIMEOUT),
+        LaneKind::Direct => connect_timeout(&host_port(host, port), DIAL_TIMEOUT),
         LaneKind::Socks5 => {
             let mut s = connect_timeout(&lane.addr, DIAL_TIMEOUT)?;
             s.set_read_timeout(Some(Duration::from_secs(15)))?;
@@ -491,5 +500,12 @@ mod tests {
     #[test]
     fn finds_header_end() {
         assert_eq!(find_headers_end(b"GET / HTTP/1.1\r\n\r\nrest"), Some(18));
+    }
+
+    #[test]
+    fn brackets_ipv6_literals_for_direct_dial() {
+        assert_eq!(host_port("example.com", 443), "example.com:443");
+        assert_eq!(host_port("2606:4700:4700::1111", 443), "[2606:4700:4700::1111]:443");
+        assert_eq!(host_port("[::1]", 80), "[::1]:80");
     }
 }

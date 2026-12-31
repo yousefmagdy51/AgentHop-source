@@ -1,30 +1,44 @@
 //! Cloudflare WARP rotation ("hop"): rotate keys, reset endpoint,
 //! disconnect/connect, then verify the egress IPv6 /64 block changed.
-//! Uses the system `warp-cli` and `curl.exe` (both shipped with Windows /
-//! WARP) — no downloads.
+//! Uses the system `warp-cli`; the egress check prefers `curl.exe` (shipped
+//! with Windows 10 1803+ / Windows 11) and falls back to a built-in
+//! HTTP-over-SOCKS5 request, so no external tools are required.
 
 use crate::config::Config;
 use crate::state::epoch_now;
-use std::net::TcpStream;
+use std::io::{Read, Write};
+use std::net::{TcpStream, ToSocketAddrs};
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::time::Duration;
 
 pub fn find_warp_cli() -> Option<String> {
-    let candidates = [
-        r"C:\Program Files\Cloudflare\Cloudflare WARP\warp-cli.exe",
-        r"C:\Program Files (x86)\Cloudflare\Cloudflare WARP\warp-cli.exe",
+    let mut candidates: Vec<PathBuf> = vec![
+        PathBuf::from(r"C:\Program Files\Cloudflare\Cloudflare WARP\warp-cli.exe"),
+        PathBuf::from(r"C:\Program Files (x86)\Cloudflare\Cloudflare WARP\warp-cli.exe"),
     ];
+    // A 32-bit process sees ProgramFiles as "Program Files (x86)"; these give
+    // the native folders on every Windows architecture.
+    for key in ["ProgramW6432", "ProgramFiles", "ProgramFiles(x86)"] {
+        if let Ok(root) = std::env::var(key) {
+            candidates.push(
+                PathBuf::from(root)
+                    .join("Cloudflare")
+                    .join("Cloudflare WARP")
+                    .join("warp-cli.exe"),
+            );
+        }
+    }
     for c in candidates {
-        if PathBuf::from(c).exists() {
-            return Some(c.to_string());
+        if c.is_file() {
+            return Some(c.display().to_string());
         }
     }
     if let Ok(path) = std::env::var("PATH") {
         for dir in std::env::split_paths(&path) {
             for name in ["warp-cli.exe", "warp-cli"] {
                 let p = dir.join(name);
-                if p.exists() {
+                if p.is_file() {
                     return Some(p.display().to_string());
                 }
             }
@@ -143,7 +157,7 @@ pub fn vpn_status(cfg: &Config) -> VpnStatus {
             .filter(|l| !l.is_empty())
             .take(2)
             .collect::<Vec<_>>()
-            .join(" · ");
+            .join(" | ");
         connected = warp_connected(bin);
     }
     if let Some(s) = service_running() {
@@ -197,7 +211,7 @@ pub fn ensure_warp_ready(cfg: &Config) -> Result<(), String> {
     }
     Err(format!(
         "WARP VPN is not reachable on {socks} (status: {})",
-        run_warp(&bin, &["status"]).trim().replace('\n', " · ")
+        run_warp(&bin, &["status"]).trim().replace('\n', " | ")
     ))
 }
 
@@ -219,20 +233,171 @@ pub fn warp_connected(bin: &str) -> bool {
     s.lines().any(|l| l.contains(": Connected") && !l.contains("Disconnected"))
 }
 
-fn find_curl() -> Option<String> {
-    let sys = std::env::var("SystemRoot").unwrap_or_else(|_| "C:\\Windows".into());
-    let p = format!(r"{sys}\System32\curl.exe");
-    if PathBuf::from(&p).exists() {
-        return Some(p);
+/// Locate curl.exe. Returns None when the system has no curl at all (Windows
+/// 10 builds before 1803), so the caller can use the built-in fallback.
+pub fn find_curl() -> Option<String> {
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    if let Ok(sys) = std::env::var("SystemRoot") {
+        let sys = PathBuf::from(sys);
+        // Sysnative is the real System32 for a 32-bit process on 64-bit Windows.
+        candidates.push(sys.join("Sysnative").join("curl.exe"));
+        candidates.push(sys.join("System32").join("curl.exe"));
+        candidates.push(sys.join("SysWOW64").join("curl.exe"));
     }
-    Some("curl.exe".to_string())
+    for c in candidates {
+        if c.is_file() {
+            return Some(c.display().to_string());
+        }
+    }
+    if let Ok(path) = std::env::var("PATH") {
+        for dir in std::env::split_paths(&path) {
+            for name in ["curl.exe", "curl"] {
+                let p = dir.join(name);
+                if p.is_file() {
+                    return Some(p.display().to_string());
+                }
+            }
+        }
+    }
+    None
 }
 
-/// Egress IPv6 via the WARP SOCKS lane (curl through the proxy, so we measure
-/// the address OpenCode would actually exit from). Returns compressed form.
-fn egress_ip(socks_addr: &str) -> Option<String> {
-    let curl = find_curl()?;
-    let out = Command::new(&curl)
+/// Extract the egress address from a Cloudflare trace body (`ip=...` line)
+/// or from a plain-IP echo service. Returns the address as text.
+fn parse_egress_ip(body: &[u8]) -> Option<String> {
+    let text = String::from_utf8_lossy(body);
+    for line in text.lines() {
+        if let Some(ip) = line.trim().strip_prefix("ip=") {
+            let ip = ip.trim();
+            if !ip.is_empty() {
+                return Some(ip.to_string());
+            }
+        }
+    }
+    for line in text.lines() {
+        let line = line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        if let Ok(parsed) = line.parse::<std::net::IpAddr>() {
+            return Some(parsed.to_string());
+        }
+    }
+    None
+}
+
+fn find_sub(hay: &[u8], needle: &[u8]) -> Option<usize> {
+    if needle.is_empty() || hay.len() < needle.len() {
+        return None;
+    }
+    hay.windows(needle.len()).position(|w| w == needle)
+}
+
+fn decode_chunked(body: &[u8]) -> Vec<u8> {
+    let mut out = Vec::new();
+    let mut rest = body;
+    loop {
+        let Some(pos) = find_sub(rest, b"\r\n") else { break };
+        let size_line = String::from_utf8_lossy(&rest[..pos]);
+        let size_hex = size_line.split(';').next().unwrap_or("").trim();
+        let Ok(size) = usize::from_str_radix(size_hex, 16) else { break };
+        if size == 0 {
+            break;
+        }
+        let data = &rest[pos + 2..];
+        if data.len() < size {
+            out.extend_from_slice(data);
+            break;
+        }
+        out.extend_from_slice(&data[..size]);
+        let after = &data[size..];
+        rest = if after.starts_with(b"\r\n") { &after[2..] } else { after };
+    }
+    out
+}
+
+/// Return the body of an HTTP/1.x 200 response (de-chunked when needed).
+fn http_body(buf: &[u8]) -> Option<Vec<u8>> {
+    let (head, body) = match find_sub(buf, b"\r\n\r\n") {
+        Some(i) => (&buf[..i], &buf[i + 4..]),
+        None => match find_sub(buf, b"\n\n") {
+            Some(i) => (&buf[..i], &buf[i + 2..]),
+            None => return None,
+        },
+    };
+    let head_text = String::from_utf8_lossy(head);
+    let status_ok = head_text.lines().next().map(|l| l.contains(" 200")).unwrap_or(false);
+    if !status_ok {
+        return None;
+    }
+    let chunked = head_text
+        .to_ascii_lowercase()
+        .lines()
+        .any(|l| l.starts_with("transfer-encoding:") && l.contains("chunked"));
+    if chunked {
+        Some(decode_chunked(body))
+    } else {
+        Some(body.to_vec())
+    }
+}
+
+/// Minimal plain-HTTP GET through a SOCKS5 proxy (stdlib only, no TLS).
+fn http_get_via_socks(socks_addr: &str, host: &str, path: &str, timeout: Duration) -> Option<Vec<u8>> {
+    let addrs: Vec<_> = socks_addr.to_socket_addrs().ok()?.collect();
+    let mut stream: Option<TcpStream> = None;
+    for sa in addrs {
+        if let Ok(s) = TcpStream::connect_timeout(&sa, timeout) {
+            stream = Some(s);
+            break;
+        }
+    }
+    let mut stream = stream?;
+    stream.set_read_timeout(Some(timeout)).ok()?;
+    stream.set_write_timeout(Some(timeout)).ok()?;
+    crate::socks::socks5_connect(&mut stream, host, 80, "", "").ok()?;
+    let req = format!(
+        "GET {path} HTTP/1.1\r\nHost: {host}\r\nUser-Agent: agenthop/{}\r\nAccept: */*\r\nConnection: close\r\n\r\n",
+        crate::VERSION
+    );
+    stream.write_all(req.as_bytes()).ok()?;
+    let mut buf: Vec<u8> = Vec::new();
+    let mut chunk = [0u8; 4096];
+    loop {
+        match stream.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(n) => {
+                buf.extend_from_slice(&chunk[..n]);
+                if buf.len() >= 64 * 1024 {
+                    break;
+                }
+            }
+            // Timeout / reset after partial data: parse what we have.
+            Err(_) => break,
+        }
+    }
+    http_body(&buf)
+}
+
+/// Built-in egress check (used when curl.exe is missing or failed): a plain
+/// HTTP request through the WARP SOCKS lane.
+fn egress_ip_http(socks_addr: &str) -> Option<String> {
+    let timeout = Duration::from_secs(12);
+    for (host, path) in [
+        ("www.cloudflare.com", "/cdn-cgi/trace"),
+        ("ipv6.icanhazip.com", "/"),
+        ("api.ipify.org", "/"),
+    ] {
+        if let Some(body) = http_get_via_socks(socks_addr, host, path, timeout) {
+            if let Some(ip) = parse_egress_ip(&body) {
+                return Some(ip);
+            }
+        }
+    }
+    None
+}
+
+fn egress_ip_curl(curl: &str, socks_addr: &str) -> Option<String> {
+    let out = Command::new(curl)
         .args([
             "-s",
             "--max-time",
@@ -249,13 +414,19 @@ fn egress_ip(socks_addr: &str) -> Option<String> {
     if !out.status.success() {
         return None;
     }
-    let text = String::from_utf8_lossy(&out.stdout);
-    for line in text.lines() {
-        if let Some(ip) = line.strip_prefix("ip=") {
-            return Some(ip.trim().to_string());
+    parse_egress_ip(&out.stdout)
+}
+
+/// Egress IPv6 via the WARP SOCKS lane (curl when available, otherwise the
+/// built-in HTTP-over-SOCKS check), so we measure the address OpenCode would
+/// actually exit from. Returns compressed form.
+fn egress_ip(socks_addr: &str) -> Option<String> {
+    if let Some(curl) = find_curl() {
+        if let Some(ip) = egress_ip_curl(&curl, socks_addr) {
+            return Some(ip);
         }
     }
-    None
+    egress_ip_http(socks_addr)
 }
 
 /// First four hextets of an IPv6 address, normalised (the /64 prefix).
@@ -430,5 +601,100 @@ mod tests {
     #[test]
     fn normalize_rejects_ipv4() {
         assert_eq!(normalize_v6_64("127.0.0.1"), "");
+    }
+
+    #[test]
+    fn parses_egress_trace_and_plain_ip() {
+        let trace = b"fl=abc\nh=www.cloudflare.com\nip=2a09:bac5:30c4:1eb::31:180\nts=1\n";
+        assert_eq!(parse_egress_ip(trace).as_deref(), Some("2a09:bac5:30c4:1eb::31:180"));
+        assert_eq!(parse_egress_ip(b"2a09:bac5::1\n").as_deref(), Some("2a09:bac5::1"));
+        assert_eq!(parse_egress_ip(b"104.28.203.125").as_deref(), Some("104.28.203.125"));
+        assert_eq!(parse_egress_ip(b"<html>error</html>"), None);
+    }
+
+    #[test]
+    fn parses_http_bodies() {
+        let plain = b"HTTP/1.1 200 OK\r\nContent-Length: 20\r\n\r\nip=2001:db8::1\r\nwarp=on";
+        let body = http_body(plain).unwrap();
+        assert_eq!(parse_egress_ip(&body).as_deref(), Some("2001:db8::1"));
+
+        let chunked = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nip=20\r\n4\r\n09:x\r\n0\r\n\r\n";
+        let body = http_body(chunked).unwrap();
+        assert_eq!(String::from_utf8(body).unwrap(), "ip=2009:x");
+
+        let moved = b"HTTP/1.1 301 Moved Permanently\r\nLocation: https://x/\r\n\r\n";
+        assert!(http_body(moved).is_none());
+    }
+
+    #[test]
+    fn http_over_socks_fallback_reads_egress_ip() {
+        use std::net::TcpListener;
+        use std::thread;
+
+        // Origin web server: answers one plain HTTP request with a chunked body.
+        let origin = TcpListener::bind("127.0.0.1:0").unwrap();
+        let origin_addr = origin.local_addr().unwrap();
+        let origin_thread = thread::spawn(move || {
+            let (mut s, _) = origin.accept().unwrap();
+            let mut req = Vec::new();
+            let mut b = [0u8; 512];
+            loop {
+                let n = s.read(&mut b).unwrap_or(0);
+                if n == 0 {
+                    break;
+                }
+                req.extend_from_slice(&b[..n]);
+                if find_sub(&req, b"\r\n\r\n").is_some() {
+                    break;
+                }
+            }
+            let req_text = String::from_utf8_lossy(&req).to_string();
+            assert!(req_text.starts_with("GET /cdn-cgi/trace HTTP/1.1\r\n"), "{req_text}");
+            assert!(req_text.contains("Host: www.cloudflare.com\r\n"), "{req_text}");
+            let resp = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\nc\r\nip=2a09::42\n\r\n0\r\n\r\n";
+            s.write_all(resp).unwrap();
+        });
+
+        // Minimal SOCKS5 proxy: no-auth greeting + CONNECT to the origin above.
+        let socks = TcpListener::bind("127.0.0.1:0").unwrap();
+        let socks_addr = socks.local_addr().unwrap().to_string();
+        let socks_thread = thread::spawn(move || {
+            let (mut c, _) = socks.accept().unwrap();
+            let mut greet = [0u8; 3];
+            c.read_exact(&mut greet).unwrap();
+            assert_eq!(greet, [0x05, 0x01, 0x00]);
+            c.write_all(&[0x05, 0x00]).unwrap();
+            let mut head = [0u8; 4];
+            c.read_exact(&mut head).unwrap();
+            assert_eq!(&head[..3], &[0x05, 0x01, 0x00]);
+            let host = match head[3] {
+                0x03 => {
+                    let mut len = [0u8; 1];
+                    c.read_exact(&mut len).unwrap();
+                    let mut h = vec![0u8; len[0] as usize];
+                    c.read_exact(&mut h).unwrap();
+                    String::from_utf8(h).unwrap()
+                }
+                other => panic!("expected domain address, got atyp {other}"),
+            };
+            let mut port = [0u8; 2];
+            c.read_exact(&mut port).unwrap();
+            assert_eq!(host, "www.cloudflare.com");
+            assert_eq!(u16::from_be_bytes(port), 80);
+
+            let mut up = std::net::TcpStream::connect(origin_addr).unwrap();
+            c.write_all(&[0x05, 0x00, 0x00, 0x01, 127, 0, 0, 1, 0, 0]).unwrap();
+            let mut buf = [0u8; 1024];
+            let n = c.read(&mut buf).unwrap();
+            up.write_all(&buf[..n]).unwrap();
+            let mut resp = Vec::new();
+            up.read_to_end(&mut resp).unwrap();
+            c.write_all(&resp).unwrap();
+        });
+
+        let body = http_get_via_socks(&socks_addr, "www.cloudflare.com", "/cdn-cgi/trace", Duration::from_secs(5)).unwrap();
+        assert_eq!(parse_egress_ip(&body).as_deref(), Some("2a09::42"));
+        origin_thread.join().unwrap();
+        socks_thread.join().unwrap();
     }
 }
