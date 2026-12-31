@@ -13,7 +13,7 @@ use std::net::TcpStream;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
-pub(crate) const VERSION: &str = "0.4.0";
+pub(crate) const VERSION: &str = "0.4.1";
 
 /// True when `dir` can be created and written to (works on read-only or
 /// protected folders such as Program Files, where the portable layout cannot
@@ -461,10 +461,31 @@ fn cmd_doctor(cfg: &Config) -> i32 {
             }
         }
     }
+    // If this terminal's proxy env does not point at this daemon, agents
+    // launched from the desktop can bypass the proxy (and its fresh egress
+    // address) entirely — the guard's hop would then have no effect on them.
+    let http = format!("http://{}", cfg.listen);
+    let https = std::env::var("HTTPS_PROXY").unwrap_or_default();
+    let httpv = std::env::var("HTTP_PROXY").unwrap_or_default();
+    if https != http && httpv != http {
+        println!(
+            "  note           : proxy env is not set to {http} here — run `agenthop env opencode` for the OpenCode desktop service, or `agenthop env set-windows` for terminals"
+        );
+    }
     if code != 0 {
         code = 1;
     }
     code
+}
+
+/// Service-env assignments that point the OpenCode desktop background
+/// service at this daemon. (Pure builder, so it can be unit-tested.)
+fn opencode_service_env(cfg: &Config) -> Vec<(String, String)> {
+    vec![
+        ("HTTPS_PROXY".to_string(), format!("http://{}", cfg.listen)),
+        ("HTTP_PROXY".to_string(), format!("http://{}", cfg.listen)),
+        ("NO_PROXY".to_string(), "localhost,127.0.0.1,::1".to_string()),
+    ]
 }
 
 fn cmd_env(cfg: &Config, shell: &str) -> i32 {
@@ -534,8 +555,39 @@ fn cmd_env(cfg: &Config, shell: &str) -> i32 {
                 2
             }
         }
+        "opencode" => {
+            // Point the OpenCode desktop background service itself at this
+            // proxy. Without this the desktop app talks directly and a hop
+            // (fresh egress) has no effect on its traffic.
+            let Some(exe) = db::find_opencode_exe() else {
+                eprintln!("OpenCode CLI not found — install OpenCode desktop first, then re-run.");
+                return 2;
+            };
+            println!("pointing OpenCode service at AgentHop via {}", exe.display());
+            let mut code = 0;
+            for (k, v) in opencode_service_env(cfg) {
+                let st = std::process::Command::new(&exe)
+                    .args(["service", "set", "env", &k, &v])
+                    .status();
+                match st {
+                    Ok(s) if s.success() => println!("  {k}={v}"),
+                    Ok(s) => {
+                        eprintln!("  {k}: opencode cli exited with {}", s.code().unwrap_or(-1));
+                        code = 1;
+                    }
+                    Err(e) => {
+                        eprintln!("  {k}: failed to run opencode cli: {e}");
+                        code = 1;
+                    }
+                }
+            }
+            if code == 0 {
+                println!("Restart OpenCode completely (including its background service) so it picks up the new env.");
+            }
+            code
+        }
         other => {
-            eprintln!("unknown shell '{other}' (use powershell|bash|cmd|set-windows|unset-windows)");
+            eprintln!("unknown shell '{other}' (use powershell|bash|cmd|set-windows|unset-windows|opencode)");
             2
         }
     }
@@ -727,6 +779,7 @@ USAGE:\n\
   agenthop env <powershell|bash|cmd> print env snippet for your agent/shell\n\
   agenthop env set-windows           persist user env vars (Windows)\n\
   agenthop env unset-windows         remove persisted user env vars (Windows)\n\
+  agenthop env opencode              point OpenCode desktop service at this proxy\n\
   agenthop init                      write example config to the AgentHop home dir\n\
 \n\
 Any agent that respects HTTPS_PROXY / ALL_PROXY works: OpenCode, Claude Code,\n\
@@ -793,4 +846,22 @@ fn main() {
         }
     };
     std::process::exit(code);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn opencode_service_env_points_at_daemon() {
+        let cfg = Config::default();
+        assert_eq!(
+            opencode_service_env(&cfg),
+            vec![
+                ("HTTPS_PROXY".to_string(), "http://127.0.0.1:18080".to_string()),
+                ("HTTP_PROXY".to_string(), "http://127.0.0.1:18080".to_string()),
+                ("NO_PROXY".to_string(), "localhost,127.0.0.1,::1".to_string()),
+            ]
+        );
+    }
 }

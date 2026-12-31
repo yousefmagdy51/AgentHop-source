@@ -495,8 +495,12 @@ fn ensure_registration(bin: &str) -> bool {
 }
 
 fn reconnect_cycle(bin: &str, socks_addr: &str) -> bool {
+    reconnect_cycle_gap(bin, socks_addr, Duration::from_millis(900))
+}
+
+fn reconnect_cycle_gap(bin: &str, socks_addr: &str, gap: Duration) -> bool {
     let _ = run_warp(bin, &["disconnect"]);
-    std::thread::sleep(Duration::from_millis(900));
+    std::thread::sleep(gap);
     let _ = run_warp(bin, &["connect"]);
     for _ in 0..30 {
         std::thread::sleep(Duration::from_millis(1500));
@@ -507,6 +511,16 @@ fn reconnect_cycle(bin: &str, socks_addr: &str) -> bool {
         }
     }
     false
+}
+
+fn egress_prefix(socks_addr: &str) -> String {
+    egress_ip(socks_addr).map(|ip| normalize_v6_64(&ip)).unwrap_or_default()
+}
+
+/// True when a hop attempt is not usable yet: the egress check is
+/// unavailable, or Cloudflare handed back the very same /64 block.
+fn hop_needs_retry(old_prefix: &str, new_prefix: &str) -> bool {
+    new_prefix.is_empty() || (!old_prefix.is_empty() && new_prefix == old_prefix)
 }
 
 /// Rotate the WARP egress identity. Returns a human-readable summary.
@@ -546,26 +560,37 @@ pub fn hop(cfg: &Config, force: bool) -> Result<String, String> {
             return Err("WARP registration missing and could not be recreated".to_string());
         }
     }
-    let mut new_prefix = egress_ip(&socks_addr)
-        .map(|ip| normalize_v6_64(&ip))
-        .unwrap_or_default();
+    let mut new_prefix = egress_prefix(&socks_addr);
 
-    if new_prefix.is_empty() {
-        // Connected but the egress check failed (slow tunnel after reconnect):
-        // give it one more reconnect + retry before declaring success.
-        if reconnect_cycle(&bin, &socks_addr) {
-            new_prefix = egress_ip(&socks_addr)
-                .map(|ip| normalize_v6_64(&ip))
-                .unwrap_or_default();
+    if hop_needs_retry(&old_prefix, &new_prefix) {
+        // Egress check failed or the same block came back: the tunnel may
+        // just be warming up — give it a moment and look again before
+        // spending another reconnect cycle.
+        std::thread::sleep(Duration::from_secs(2));
+        new_prefix = egress_prefix(&socks_addr);
+    }
+
+    if hop_needs_retry(&old_prefix, &new_prefix) {
+        // Stronger second attempt: rotate the keys and reset the endpoint
+        // again, then reconnect after a longer gap so a genuinely fresh
+        // endpoint is negotiated instead of the previous one being reused.
+        std::thread::sleep(Duration::from_secs(3));
+        let _ = run_warp(&bin, &["tunnel", "rotate-keys"]);
+        let _ = run_warp(&bin, &["tunnel", "endpoint", "reset"]);
+        if reconnect_cycle_gap(&bin, &socks_addr, Duration::from_secs(3)) {
+            new_prefix = egress_prefix(&socks_addr);
         }
     }
 
     if !old_prefix.is_empty() && new_prefix == old_prefix {
-        // Cloudflare handed back the same block — one more cycle.
-        if reconnect_cycle(&bin, &socks_addr) {
-            new_prefix = egress_ip(&socks_addr)
-                .map(|ip| normalize_v6_64(&ip))
-                .unwrap_or_default();
+        // Last resort, only when Cloudflare keeps handing back the exact
+        // same block: a brand-new registration is a new device identity and
+        // lands in a fresh address pool. A hop that already changed the
+        // block never reaches this.
+        let _ = run_warp(&bin, &["registration", "new"]);
+        let _ = run_warp(&bin, &["mode", "proxy"]);
+        if reconnect_cycle_gap(&bin, &socks_addr, Duration::from_secs(2)) {
+            new_prefix = egress_prefix(&socks_addr);
         }
     }
 
@@ -601,6 +626,19 @@ mod tests {
     #[test]
     fn normalize_rejects_ipv4() {
         assert_eq!(normalize_v6_64("127.0.0.1"), "");
+    }
+
+    #[test]
+    fn hop_retry_only_when_unusable() {
+        // Fresh block -> done, no extra cycles.
+        assert!(!hop_needs_retry("2a09:bac5:30dc:2c5a", "2a09:bac5:1111:2222"));
+        // Same block handed back -> retry.
+        assert!(hop_needs_retry("2a09:bac5:30dc:2c5a", "2a09:bac5:30dc:2c5a"));
+        // Egress check unavailable -> retry.
+        assert!(hop_needs_retry("2a09:bac5:30dc:2c5a", ""));
+        assert!(hop_needs_retry("", ""));
+        // Before-prefix unknown but after known -> accept the new block.
+        assert!(!hop_needs_retry("", "2a09:bac5:30dc:2c5a"));
     }
 
     #[test]

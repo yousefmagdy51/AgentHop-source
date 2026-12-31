@@ -1,6 +1,6 @@
 [package]
 name = "agenthop"
-version = "0.4.0"
+version = "0.4.1"
 edition = "2021"
 description = "Agent-agnostic local proxy daemon: route any AI coding agent through Direct / WARP / custom upstream lanes."
 license = "MIT"

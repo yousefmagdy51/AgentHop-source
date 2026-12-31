@@ -94,6 +94,10 @@ $oc = "$env:LOCALAPPDATA\Programs\ai.opencode.desktop\opencode-cli.exe"
 & $oc service set env NO_PROXY    localhost,127.0.0.1,::1
 ```
 
+The one-command equivalent (uses whichever CLI `doctor` finds):
+`.\agenthop.exe env opencode` — then still restart OpenCode completely
+(including its background service) so it picks up the new env.
+
 **Cursor** — in `%APPDATA%\Cursor\User\settings.json`:
 
 ```json
@@ -120,6 +124,21 @@ and Antigravity/Google limits are tied to the account, not the IP — hopping
 changes the egress route there, it does not reset their quota.
 
 ---
+
+## v0.4.1 — Stronger hop retry & one-command OpenCode routing
+
+- **Hop escalation** — if Cloudflare hands back the same IPv6 /64 after the
+  first rotation (so the free limit stays in place), the hop now re-checks
+  after a short warm-up, retries with fresh keys/endpoint and a longer
+  reconnect gap, and only as a last resort creates a new WARP registration
+  (new device identity → fresh address pool). Hops that succeed on the first
+  cycle behave exactly as before.
+- **`agenthop env opencode`** — points the OpenCode desktop background
+  service at the proxy in one command. Previously this was a manual
+  three-line `service set env` ritual that was easy to miss; without it the
+  desktop app bypassed the proxy and a hop had no effect on its traffic.
+- **`doctor`** now hints when the terminal proxy env does not point at this
+  daemon, so that bypass is visible instead of silent.
 
 ## v0.4.0 — Runs on every Windows 10 & 11
 
@@ -258,6 +277,7 @@ agenthop dashboard                 start daemon if needed, open dashboard
 agenthop env <powershell|bash|cmd> print env snippet
 agenthop env set-windows           persist user env vars (Windows)
 agenthop env unset-windows         remove persisted user env vars
+agenthop env opencode              point OpenCode desktop service at this proxy
 agenthop init                      write example config to the home dir
 ```
 
