@@ -5,12 +5,25 @@
 //! HTTP-over-SOCKS5 request, so no external tools are required.
 
 use crate::config::Config;
-use crate::state::epoch_now;
+use crate::state::{epoch_now, VpnState};
 use std::io::{Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
-use std::time::Duration;
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
+
+/// Resolve a Windows system executable strictly inside `%SystemRoot%\System32`.
+#[cfg(windows)]
+pub fn system32_exe(name: &str) -> PathBuf {
+    if let Ok(root) = std::env::var("SystemRoot") {
+        let p = PathBuf::from(&root).join("System32").join(name);
+        if p.is_file() {
+            return p;
+        }
+    }
+    PathBuf::from(name)
+}
 
 pub fn find_warp_cli() -> Option<String> {
     let mut candidates: Vec<PathBuf> = vec![
@@ -47,6 +60,10 @@ pub fn find_warp_cli() -> Option<String> {
     None
 }
 
+pub fn warp_cli_present() -> bool {
+    find_warp_cli().is_some()
+}
+
 /// The local SOCKS5 address that the WARP lane points at (proxy mode).
 pub fn warp_socks_addr(cfg: &Config) -> String {
     cfg.lane("warp")
@@ -67,7 +84,7 @@ pub fn socks_port_open(addr: &str) -> bool {
 
 #[cfg(windows)]
 fn service_running() -> Option<bool> {
-    let out = Command::new("sc")
+    let out = Command::new(system32_exe("sc.exe"))
         .args(["query", "CloudflareWARP"])
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -93,7 +110,7 @@ fn ensure_service_running() -> Result<(), String> {
         if service_running() == Some(true) {
             return Ok(());
         }
-        let _ = Command::new("sc")
+        let _ = Command::new(system32_exe("sc.exe"))
             .args(["start", "CloudflareWARP"])
             .stdin(Stdio::null())
             .stdout(Stdio::null())
@@ -105,7 +122,7 @@ fn ensure_service_running() -> Result<(), String> {
                 return Ok(());
             }
         }
-        let _ = Command::new("net")
+        let _ = Command::new(system32_exe("net.exe"))
             .args(["start", "CloudflareWARP"])
             .stdin(Stdio::null())
             .stdout(Stdio::null())
@@ -115,10 +132,10 @@ fn ensure_service_running() -> Result<(), String> {
         if service_running() == Some(true) {
             return Ok(());
         }
-        return Err(
+        Err(
             "Cloudflare WARP service (CloudflareWARP) is not running and could not be started (run as administrator once)"
                 .to_string(),
-        );
+        )
     }
     #[cfg(not(windows))]
     {
@@ -126,6 +143,7 @@ fn ensure_service_running() -> Result<(), String> {
     }
 }
 
+#[derive(Clone, Debug)]
 pub struct VpnStatus {
     pub cli_found: bool,
     pub service_running: bool,
@@ -139,6 +157,50 @@ impl VpnStatus {
     pub fn ok(&self) -> bool {
         self.cli_found && self.service_running && self.connected && self.socks_open
     }
+}
+
+/// Map a live `VpnStatus` snapshot onto the explicit `VpnState` machine.
+pub fn derive_vpn_state(vs: &VpnStatus, requires_vpn: bool, connecting: bool) -> VpnState {
+    if !requires_vpn {
+        return if vs.ok() {
+            VpnState::VpnConnected
+        } else {
+            VpnState::DirectAllowed
+        };
+    }
+    if connecting {
+        return VpnState::VpnConnecting;
+    }
+    if !vs.cli_found || !vs.service_running {
+        return VpnState::VpnUnavailable;
+    }
+    if vs.connected && vs.socks_open {
+        VpnState::VpnConnected
+    } else if vs.connected || vs.socks_open {
+        VpnState::VpnDegraded
+    } else {
+        VpnState::RecoveryPending
+    }
+}
+
+/// Cached `vpn_status` to prevent spawning `warp-cli`/`sc` every 2s from the dashboard.
+pub fn vpn_status_cached(cfg: &Config, max_age_secs: u64) -> VpnStatus {
+    static CACHE: OnceLock<Mutex<Option<(Instant, VpnStatus)>>> = OnceLock::new();
+    let cache = CACHE.get_or_init(|| Mutex::new(None));
+    if max_age_secs > 0 {
+        if let Ok(g) = cache.lock() {
+            if let Some((ts, ref status)) = *g {
+                if ts.elapsed() < Duration::from_secs(max_age_secs) {
+                    return status.clone();
+                }
+            }
+        }
+    }
+    let fresh = vpn_status(cfg);
+    if let Ok(mut g) = cache.lock() {
+        *g = Some((Instant::now(), fresh.clone()));
+    }
+    fresh
 }
 
 /// Live status of the VPN (Cloudflare WARP) used for hopping.
@@ -178,16 +240,17 @@ pub fn vpn_status(cfg: &Config) -> VpnStatus {
 /// proxy mode and actually reachable on its SOCKS port. Self-heals common
 /// failures: stopped service, missing registration, disconnected tunnel.
 pub fn ensure_warp_ready(cfg: &Config) -> Result<(), String> {
-    let bin = find_warp_cli()
-        .ok_or_else(|| "warp-cli not found — install Cloudflare WARP (the VPN used for hopping)".to_string())?;
+    let bin = find_warp_cli().ok_or_else(|| {
+        "warp-cli not found — install Cloudflare WARP (the VPN used for hopping)".to_string()
+    })?;
     let socks = warp_socks_addr(cfg);
     ensure_service_running()?;
 
     let status = run_warp(&bin, &["status"]).to_lowercase();
-    if status.contains("registration missing") || status.contains("not registered") {
-        if !ensure_registration(&bin) {
-            return Err("WARP registration missing and could not be recreated".to_string());
-        }
+    if (status.contains("registration missing") || status.contains("not registered"))
+        && !ensure_registration(&bin)
+    {
+        return Err("WARP registration missing and could not be recreated".to_string());
     }
     // Proxy mode is what exposes the SOCKS5 lane on 127.0.0.1:40000.
     let _ = run_warp(&bin, &["mode", "proxy"]);
@@ -216,21 +279,54 @@ pub fn ensure_warp_ready(cfg: &Config) -> Result<(), String> {
 }
 
 fn run_warp(bin: &str, args: &[&str]) -> String {
-    let out = Command::new(bin)
+    // Bounded wait: a hung warp-cli (e.g. a stuck service) must never freeze
+    // the hop thread forever — `hop_in_progress` would stay set and every
+    // later hop would be refused as "already running".
+    run_warp_timeout(bin, args, Duration::from_secs(20))
+}
+
+fn run_warp_timeout(bin: &str, args: &[&str], timeout: Duration) -> String {
+    let mut child = match Command::new(bin)
         .args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(std::process::Stdio::null())
-        .output();
-    match out {
-        Ok(o) => String::from_utf8_lossy(&o.stdout).to_string(),
-        Err(_) => String::new(),
+        .stderr(Stdio::null())
+        .spawn()
+    {
+        Ok(c) => c,
+        Err(_) => return String::new(),
+    };
+    let mut pipe = child.stdout.take();
+    let reader = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(mut s) = pipe.take() {
+            let _ = s.read_to_end(&mut buf);
+        }
+        buf
+    });
+    let deadline = Instant::now() + timeout;
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => break,
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(25));
+            }
+            Err(_) => break,
+        }
     }
+    let buf = reader.join().unwrap_or_default();
+    String::from_utf8_lossy(&buf).to_string()
 }
 
 pub fn warp_connected(bin: &str) -> bool {
     let s = run_warp(bin, &["status"]);
-    s.lines().any(|l| l.contains(": Connected") && !l.contains("Disconnected"))
+    s.lines()
+        .any(|l| l.contains(": Connected") && !l.contains("Disconnected"))
 }
 
 /// Locate curl.exe. Returns None when the system has no curl at all (Windows
@@ -296,11 +392,12 @@ fn find_sub(hay: &[u8], needle: &[u8]) -> Option<usize> {
 fn decode_chunked(body: &[u8]) -> Vec<u8> {
     let mut out = Vec::new();
     let mut rest = body;
-    loop {
-        let Some(pos) = find_sub(rest, b"\r\n") else { break };
+    while let Some(pos) = find_sub(rest, b"\r\n") {
         let size_line = String::from_utf8_lossy(&rest[..pos]);
         let size_hex = size_line.split(';').next().unwrap_or("").trim();
-        let Ok(size) = usize::from_str_radix(size_hex, 16) else { break };
+        let Ok(size) = usize::from_str_radix(size_hex, 16) else {
+            break;
+        };
         if size == 0 {
             break;
         }
@@ -311,7 +408,11 @@ fn decode_chunked(body: &[u8]) -> Vec<u8> {
         }
         out.extend_from_slice(&data[..size]);
         let after = &data[size..];
-        rest = if after.starts_with(b"\r\n") { &after[2..] } else { after };
+        rest = if after.starts_with(b"\r\n") {
+            &after[2..]
+        } else {
+            after
+        };
     }
     out
 }
@@ -320,13 +421,17 @@ fn decode_chunked(body: &[u8]) -> Vec<u8> {
 fn http_body(buf: &[u8]) -> Option<Vec<u8>> {
     let (head, body) = match find_sub(buf, b"\r\n\r\n") {
         Some(i) => (&buf[..i], &buf[i + 4..]),
-        None => match find_sub(buf, b"\n\n") {
-            Some(i) => (&buf[..i], &buf[i + 2..]),
-            None => return None,
-        },
+        None => {
+            let i = find_sub(buf, b"\n\n")?;
+            (&buf[..i], &buf[i + 2..])
+        }
     };
     let head_text = String::from_utf8_lossy(head);
-    let status_ok = head_text.lines().next().map(|l| l.contains(" 200")).unwrap_or(false);
+    let status_ok = head_text
+        .lines()
+        .next()
+        .map(|l| l.contains(" 200"))
+        .unwrap_or(false);
     if !status_ok {
         return None;
     }
@@ -342,7 +447,12 @@ fn http_body(buf: &[u8]) -> Option<Vec<u8>> {
 }
 
 /// Minimal plain-HTTP GET through a SOCKS5 proxy (stdlib only, no TLS).
-fn http_get_via_socks(socks_addr: &str, host: &str, path: &str, timeout: Duration) -> Option<Vec<u8>> {
+fn http_get_via_socks(
+    socks_addr: &str,
+    host: &str,
+    path: &str,
+    timeout: Duration,
+) -> Option<Vec<u8>> {
     let addrs: Vec<_> = socks_addr.to_socket_addrs().ok()?.collect();
     let mut stream: Option<TcpStream> = None;
     for sa in addrs {
@@ -437,8 +547,16 @@ pub fn normalize_v6_64(ip: &str) -> String {
     }
     let groups: Vec<String> = if ip.contains("::") {
         let (head, tail) = ip.split_once("::").unwrap_or(("", ""));
-        let head_parts: Vec<&str> = if head.is_empty() { vec![] } else { head.split(':').collect() };
-        let tail_parts: Vec<&str> = if tail.is_empty() { vec![] } else { tail.split(':').collect() };
+        let head_parts: Vec<&str> = if head.is_empty() {
+            vec![]
+        } else {
+            head.split(':').collect()
+        };
+        let tail_parts: Vec<&str> = if tail.is_empty() {
+            vec![]
+        } else {
+            tail.split(':').collect()
+        };
         let missing = 8usize.saturating_sub(head_parts.len() + tail_parts.len());
         let mut all: Vec<String> = head_parts.iter().map(|s| s.to_string()).collect();
         for _ in 0..missing {
@@ -454,10 +572,7 @@ pub fn normalize_v6_64(ip: &str) -> String {
     }
     groups[..4]
         .iter()
-        .map(|g| {
-            u16::from_str_radix(if g.is_empty() { "0" } else { g }, 16)
-                .unwrap_or(0)
-        })
+        .map(|g| u16::from_str_radix(if g.is_empty() { "0" } else { g }, 16).unwrap_or(0))
         .map(|v| format!("{v:x}"))
         .collect::<Vec<_>>()
         .join(":")
@@ -475,7 +590,11 @@ fn read_last_hop() -> u64 {
 }
 
 fn write_last_hop() {
-    let _ = std::fs::write(last_hop_file(), epoch_now().to_string());
+    let target = last_hop_file();
+    let tmp = PathBuf::from(format!("{}.tmp", target.display()));
+    if std::fs::write(&tmp, epoch_now().to_string()).is_ok() {
+        let _ = std::fs::rename(&tmp, &target);
+    }
 }
 
 fn ensure_registration(bin: &str) -> bool {
@@ -514,7 +633,9 @@ fn reconnect_cycle_gap(bin: &str, socks_addr: &str, gap: Duration) -> bool {
 }
 
 fn egress_prefix(socks_addr: &str) -> String {
-    egress_ip(socks_addr).map(|ip| normalize_v6_64(&ip)).unwrap_or_default()
+    egress_ip(socks_addr)
+        .map(|ip| normalize_v6_64(&ip))
+        .unwrap_or_default()
 }
 
 /// True when a hop attempt is not usable yet: the egress check is
@@ -540,7 +661,9 @@ pub fn hop(cfg: &Config, force: bool) -> Result<String, String> {
     let bin = find_warp_cli().ok_or_else(|| "warp-cli not found".to_string())?;
     let socks_addr = warp_socks_addr(cfg);
 
-    let old_prefix = egress_ip(&socks_addr).map(|ip| normalize_v6_64(&ip)).unwrap_or_default();
+    let old_prefix = egress_ip(&socks_addr)
+        .map(|ip| normalize_v6_64(&ip))
+        .unwrap_or_default();
 
     // Ensure proxy mode so the socks lane (used by the proxy) is the exit path.
     let _ = run_warp(&bin, &["mode", "proxy"]);
@@ -595,7 +718,11 @@ pub fn hop(cfg: &Config, force: bool) -> Result<String, String> {
     }
 
     write_last_hop();
-    let old_disp = if old_prefix.is_empty() { "?".to_string() } else { old_prefix.clone() };
+    let old_disp = if old_prefix.is_empty() {
+        "?".to_string()
+    } else {
+        old_prefix.clone()
+    };
     let new_disp = if new_prefix.is_empty() {
         "(connected; egress check unavailable)".to_string()
     } else {
@@ -614,7 +741,10 @@ mod tests {
 
     #[test]
     fn normalize_plain() {
-        assert_eq!(normalize_v6_64("2001:0db8:85a3:0000:8a2e:0370:7334:1234"), "2001:db8:85a3:0");
+        assert_eq!(
+            normalize_v6_64("2001:0db8:85a3:0000:8a2e:0370:7334:1234"),
+            "2001:db8:85a3:0"
+        );
     }
 
     #[test]
@@ -629,11 +759,80 @@ mod tests {
     }
 
     #[test]
+    fn derives_vpn_state_machine_correctly() {
+        let missing = VpnStatus {
+            cli_found: false,
+            service_running: false,
+            connected: false,
+            socks_open: false,
+            socks_addr: "127.0.0.1:40000".into(),
+            detail: String::new(),
+        };
+        assert_eq!(
+            derive_vpn_state(&missing, true, false),
+            VpnState::VpnUnavailable
+        );
+        assert_eq!(
+            derive_vpn_state(&missing, false, false),
+            VpnState::DirectAllowed
+        );
+        assert_eq!(
+            derive_vpn_state(&missing, true, true),
+            VpnState::VpnConnecting
+        );
+
+        let degraded = VpnStatus {
+            cli_found: true,
+            service_running: true,
+            connected: true,
+            socks_open: false,
+            socks_addr: "127.0.0.1:40000".into(),
+            detail: String::new(),
+        };
+        assert_eq!(
+            derive_vpn_state(&degraded, true, false),
+            VpnState::VpnDegraded
+        );
+
+        let connected = VpnStatus {
+            cli_found: true,
+            service_running: true,
+            connected: true,
+            socks_open: true,
+            socks_addr: "127.0.0.1:40000".into(),
+            detail: String::new(),
+        };
+        assert_eq!(
+            derive_vpn_state(&connected, true, false),
+            VpnState::VpnConnected
+        );
+
+        let down = VpnStatus {
+            cli_found: true,
+            service_running: true,
+            connected: false,
+            socks_open: false,
+            socks_addr: "127.0.0.1:40000".into(),
+            detail: String::new(),
+        };
+        assert_eq!(
+            derive_vpn_state(&down, true, false),
+            VpnState::RecoveryPending
+        );
+    }
+
+    #[test]
     fn hop_retry_only_when_unusable() {
         // Fresh block -> done, no extra cycles.
-        assert!(!hop_needs_retry("2a09:bac5:30dc:2c5a", "2a09:bac5:1111:2222"));
+        assert!(!hop_needs_retry(
+            "2a09:bac5:30dc:2c5a",
+            "2a09:bac5:1111:2222"
+        ));
         // Same block handed back -> retry.
-        assert!(hop_needs_retry("2a09:bac5:30dc:2c5a", "2a09:bac5:30dc:2c5a"));
+        assert!(hop_needs_retry(
+            "2a09:bac5:30dc:2c5a",
+            "2a09:bac5:30dc:2c5a"
+        ));
         // Egress check unavailable -> retry.
         assert!(hop_needs_retry("2a09:bac5:30dc:2c5a", ""));
         assert!(hop_needs_retry("", ""));
@@ -644,9 +843,18 @@ mod tests {
     #[test]
     fn parses_egress_trace_and_plain_ip() {
         let trace = b"fl=abc\nh=www.cloudflare.com\nip=2a09:bac5:30c4:1eb::31:180\nts=1\n";
-        assert_eq!(parse_egress_ip(trace).as_deref(), Some("2a09:bac5:30c4:1eb::31:180"));
-        assert_eq!(parse_egress_ip(b"2a09:bac5::1\n").as_deref(), Some("2a09:bac5::1"));
-        assert_eq!(parse_egress_ip(b"104.28.203.125").as_deref(), Some("104.28.203.125"));
+        assert_eq!(
+            parse_egress_ip(trace).as_deref(),
+            Some("2a09:bac5:30c4:1eb::31:180")
+        );
+        assert_eq!(
+            parse_egress_ip(b"2a09:bac5::1\n").as_deref(),
+            Some("2a09:bac5::1")
+        );
+        assert_eq!(
+            parse_egress_ip(b"104.28.203.125").as_deref(),
+            Some("104.28.203.125")
+        );
         assert_eq!(parse_egress_ip(b"<html>error</html>"), None);
     }
 
@@ -687,8 +895,14 @@ mod tests {
                 }
             }
             let req_text = String::from_utf8_lossy(&req).to_string();
-            assert!(req_text.starts_with("GET /cdn-cgi/trace HTTP/1.1\r\n"), "{req_text}");
-            assert!(req_text.contains("Host: www.cloudflare.com\r\n"), "{req_text}");
+            assert!(
+                req_text.starts_with("GET /cdn-cgi/trace HTTP/1.1\r\n"),
+                "{req_text}"
+            );
+            assert!(
+                req_text.contains("Host: www.cloudflare.com\r\n"),
+                "{req_text}"
+            );
             let resp = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\nc\r\nip=2a09::42\n\r\n0\r\n\r\n";
             s.write_all(resp).unwrap();
         });
@@ -721,7 +935,8 @@ mod tests {
             assert_eq!(u16::from_be_bytes(port), 80);
 
             let mut up = std::net::TcpStream::connect(origin_addr).unwrap();
-            c.write_all(&[0x05, 0x00, 0x00, 0x01, 127, 0, 0, 1, 0, 0]).unwrap();
+            c.write_all(&[0x05, 0x00, 0x00, 0x01, 127, 0, 0, 1, 0, 0])
+                .unwrap();
             let mut buf = [0u8; 1024];
             let n = c.read(&mut buf).unwrap();
             up.write_all(&buf[..n]).unwrap();
@@ -730,7 +945,13 @@ mod tests {
             c.write_all(&resp).unwrap();
         });
 
-        let body = http_get_via_socks(&socks_addr, "www.cloudflare.com", "/cdn-cgi/trace", Duration::from_secs(5)).unwrap();
+        let body = http_get_via_socks(
+            &socks_addr,
+            "www.cloudflare.com",
+            "/cdn-cgi/trace",
+            Duration::from_secs(5),
+        )
+        .unwrap();
         assert_eq!(parse_egress_ip(&body).as_deref(), Some("2a09::42"));
         origin_thread.join().unwrap();
         socks_thread.join().unwrap();

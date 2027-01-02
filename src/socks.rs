@@ -40,7 +40,7 @@ pub fn socks5_connect(
     username: &str,
     password: &str,
 ) -> io::Result<()> {
-    let has_pass = !username.is_empty();
+    let has_pass = !username.is_empty() || !password.is_empty();
     let greeting: &[u8] = if has_pass {
         &[0x05, 0x02, 0x00, 0x02]
     } else {
@@ -58,6 +58,9 @@ pub fn socks5_connect(
         0x02 => {
             if !has_pass {
                 return Err(io_err("upstream requires auth but none configured"));
+            }
+            if username.len() > 255 || password.len() > 255 {
+                return Err(io_err("socks5 username/password exceeds 255 bytes"));
             }
             let mut req = vec![0x01, username.len() as u8];
             req.extend_from_slice(username.as_bytes());
@@ -105,12 +108,24 @@ pub fn base64_encode(data: &[u8]) -> String {
     const TABLE: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let mut out = String::new();
     for chunk in data.chunks(3) {
-        let b = [chunk[0], *chunk.get(1).unwrap_or(&0), *chunk.get(2).unwrap_or(&0)];
+        let b = [
+            chunk[0],
+            *chunk.get(1).unwrap_or(&0),
+            *chunk.get(2).unwrap_or(&0),
+        ];
         let n = ((b[0] as u32) << 16) | ((b[1] as u32) << 8) | b[2] as u32;
         out.push(TABLE[(n >> 18) as usize & 63] as char);
         out.push(TABLE[(n >> 12) as usize & 63] as char);
-        out.push(if chunk.len() > 1 { TABLE[(n >> 6) as usize & 63] as char } else { '=' });
-        out.push(if chunk.len() > 2 { TABLE[n as usize & 63] as char } else { '=' });
+        out.push(if chunk.len() > 1 {
+            TABLE[(n >> 6) as usize & 63] as char
+        } else {
+            '='
+        });
+        out.push(if chunk.len() > 2 {
+            TABLE[n as usize & 63] as char
+        } else {
+            '='
+        });
     }
     out
 }
@@ -138,5 +153,24 @@ mod tests {
     fn base64_roundtrip_shape() {
         assert_eq!(base64_encode(b"user:pass"), "dXNlcjpwYXNz");
         assert_eq!(base64_encode(b"a"), "YQ==");
+    }
+
+    #[test]
+    fn rejects_credentials_over_255_bytes() {
+        use std::io::Write;
+        use std::net::{TcpListener, TcpStream};
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut s, _) = listener.accept().unwrap();
+            let mut greet = [0u8; 4];
+            let _ = s.read_exact(&mut greet);
+            let _ = s.write_all(&[0x05, 0x02]);
+        });
+        let mut client = TcpStream::connect(addr).unwrap();
+        let long_user = "a".repeat(256);
+        let res = socks5_connect(&mut client, "example.com", 443, &long_user, "pw");
+        assert!(res.is_err());
+        server.join().unwrap();
     }
 }

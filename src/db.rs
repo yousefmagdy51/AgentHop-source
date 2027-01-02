@@ -57,14 +57,32 @@ mod winsqlite {
     // this backend (the exe still starts and falls back to sqlite3/Python).
     // The 32-bit DLL exports stdcall functions, hence `extern "system"`
     // (which is plain C on x64).
+    // LOAD_LIBRARY_SEARCH_SYSTEM32 = 0x00000800 — never searches current dir or exe dir.
+    const LOAD_LIBRARY_SEARCH_SYSTEM32: u32 = 0x0000_0800;
+
     extern "system" {
-        fn LoadLibraryW(lp_lib_file_name: *const u16) -> *mut c_void;
+        fn LoadLibraryExW(
+            lp_lib_file_name: *const u16,
+            h_file: *mut c_void,
+            dw_flags: u32,
+        ) -> *mut c_void;
         fn GetProcAddress(h_module: *mut c_void, lp_proc_name: *const c_char) -> *mut c_void;
     }
 
     struct Api {
-        open_v2: unsafe extern "system" fn(*const c_char, *mut *mut Sqlite3, c_int, *const c_char) -> c_int,
-        prepare_v2: unsafe extern "system" fn(*mut Sqlite3, *const c_char, c_int, *mut *mut Stmt, *mut *const c_char) -> c_int,
+        open_v2: unsafe extern "system" fn(
+            *const c_char,
+            *mut *mut Sqlite3,
+            c_int,
+            *const c_char,
+        ) -> c_int,
+        prepare_v2: unsafe extern "system" fn(
+            *mut Sqlite3,
+            *const c_char,
+            c_int,
+            *mut *mut Stmt,
+            *mut *const c_char,
+        ) -> c_int,
         step: unsafe extern "system" fn(*mut Stmt) -> c_int,
         finalize: unsafe extern "system" fn(*mut Stmt) -> c_int,
         column_count: unsafe extern "system" fn(*mut Stmt) -> c_int,
@@ -85,19 +103,35 @@ mod winsqlite {
         }
     }
 
-    fn load() -> Option<Api> {
-        let mut candidates: Vec<String> = vec!["winsqlite3.dll".to_string()];
+    fn winsqlite_candidates() -> Vec<String> {
+        let mut candidates: Vec<String> = Vec::new();
         if let Ok(root) = std::env::var("SystemRoot") {
+            // Absolute system paths only (never bare "winsqlite3.dll", which
+            // would allow local DLL hijacking from the working/exe directory).
             // Sysnative is the real System32 for a 32-bit process on 64-bit
-            // Windows; loading it from a 32-bit process fails harmlessly (wrong
-            // bitness) and the right folder is tried next.
+            // Windows; wrong-bitness attempts fail harmlessly.
             candidates.push(format!(r"{root}\Sysnative\winsqlite3.dll"));
             candidates.push(format!(r"{root}\System32\winsqlite3.dll"));
             candidates.push(format!(r"{root}\SysWOW64\winsqlite3.dll"));
         }
-        for c in candidates {
+        candidates
+    }
+
+    #[cfg(test)]
+    pub fn dll_candidates_are_absolute() -> bool {
+        let c = winsqlite_candidates();
+        !c.is_empty() && c.iter().all(|p| std::path::Path::new(p).is_absolute())
+    }
+
+    fn load() -> Option<Api> {
+        for c in winsqlite_candidates() {
+            if !Path::new(&c).is_file() {
+                continue;
+            }
             let wide: Vec<u16> = c.encode_utf16().chain(std::iter::once(0)).collect();
-            let module = unsafe { LoadLibraryW(wide.as_ptr()) };
+            let module = unsafe {
+                LoadLibraryExW(wide.as_ptr(), ptr::null_mut(), LOAD_LIBRARY_SEARCH_SYSTEM32)
+            };
             if module.is_null() {
                 continue;
             }
@@ -149,13 +183,19 @@ mod winsqlite {
     /// '|'-joined lines (the same shape the sqlite3 CLI prints).
     pub fn run(path: &Path, sql: &str, readonly: bool) -> Result<String, String> {
         let api = api().ok_or_else(|| "winsqlite3.dll not available".to_string())?;
-        let path_str = path.to_str().ok_or_else(|| "path is not valid Unicode".to_string())?;
+        let path_str = path
+            .to_str()
+            .ok_or_else(|| "path is not valid Unicode".to_string())?;
         let cpath = CString::new(path_str).map_err(|_| "path contains NUL".to_string())?;
         let csql = CString::new(sql).map_err(|_| "SQL contains NUL".to_string())?;
 
         unsafe {
             let mut db: *mut Sqlite3 = ptr::null_mut();
-            let flags = if readonly { SQLITE_OPEN_READONLY } else { SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE };
+            let flags = if readonly {
+                SQLITE_OPEN_READONLY
+            } else {
+                SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE
+            };
             let rc = (api.open_v2)(cpath.as_ptr(), &mut db, flags, ptr::null());
             if rc != SQLITE_OK {
                 let e = err_text(api, db);
@@ -303,7 +343,10 @@ fn backend_available(b: Backend) -> bool {
 /// Human-readable name of the SQLite backend the guard will use.
 pub fn sqlite_backend_name() -> &'static str {
     for (b, name) in [
-        (Backend::WinSqlite, "winsqlite3.dll (Windows built-in, no extra tools needed)"),
+        (
+            Backend::WinSqlite,
+            "winsqlite3.dll (Windows built-in, no extra tools needed)",
+        ),
         (Backend::Cli, "sqlite3 command-line tool"),
         (Backend::Python, "Python sqlite3 module"),
     ] {
@@ -317,7 +360,12 @@ pub fn sqlite_backend_name() -> &'static str {
 pub fn opencode_data_dirs() -> Vec<PathBuf> {
     let mut dirs = Vec::new();
     if let Ok(h) = std::env::var("USERPROFILE").or_else(|_| std::env::var("HOME")) {
-        dirs.push(PathBuf::from(&h).join(".local").join("share").join("opencode"));
+        dirs.push(
+            PathBuf::from(&h)
+                .join(".local")
+                .join("share")
+                .join("opencode"),
+        );
         dirs.push(PathBuf::from(&h).join(".config").join("opencode"));
     }
     if let Ok(a) = std::env::var("APPDATA") {
@@ -333,7 +381,9 @@ pub fn opencode_data_dirs() -> Vec<PathBuf> {
 pub fn opencode_db_path() -> Option<PathBuf> {
     let mut best: Option<(u64, PathBuf)> = None;
     for dir in opencode_data_dirs() {
-        let Ok(rd) = std::fs::read_dir(&dir) else { continue };
+        let Ok(rd) = std::fs::read_dir(&dir) else {
+            continue;
+        };
         for entry in rd.flatten() {
             let name = entry.file_name().to_string_lossy().to_string();
             if !name.starts_with("opencode") || !name.ends_with(".db") {
@@ -355,7 +405,7 @@ pub fn opencode_db_path() -> Option<PathBuf> {
                     }
                 }
             }
-            if best.as_ref().map_or(true, |(bt, _)| t > *bt) {
+            if best.as_ref().is_none_or(|(bt, _)| t > *bt) {
                 best = Some((t, path));
             }
         }
@@ -365,7 +415,10 @@ pub fn opencode_db_path() -> Option<PathBuf> {
 
 fn run_cli(db: &Path, sql: &str, readonly: bool) -> Result<String, String> {
     let target = if readonly {
-        format!("file:{}?mode=ro", db.display().to_string().replace('\\', "/"))
+        format!(
+            "file:{}?mode=ro",
+            db.display().to_string().replace('\\', "/")
+        )
     } else {
         db.display().to_string()
     };
@@ -418,7 +471,10 @@ fn run_sql(db: &Path, sql: &str, readonly: bool) -> Result<String, String> {
         }
     }
     if errors.is_empty() {
-        Err("no SQLite backend available (winsqlite3.dll, sqlite3 CLI and Python are all missing)".to_string())
+        Err(
+            "no SQLite backend available (winsqlite3.dll, sqlite3 CLI and Python are all missing)"
+                .to_string(),
+        )
     } else {
         Err(errors.join("; "))
     }
@@ -436,13 +492,25 @@ fn exec_sql(db: &Path, sql: &str) -> Result<String, String> {
 /// provider.free-limit error, within the look-back window. Adapted from
 /// openhop's stuck-session detection.
 pub fn stuck_sessions(lookback_secs: u64) -> Vec<String> {
-    let Some(db) = opencode_db_path() else { return Vec::new() };
+    let Some(db) = opencode_db_path() else {
+        return Vec::new();
+    };
     let now_ms = epoch_now() * 1000;
     let since = now_ms.saturating_sub(lookback_secs * 1000);
     let sql = format!(
         "SELECT m.session_id FROM session_message m JOIN (SELECT session_id, MAX(seq) AS s FROM session_message WHERE session_id IN (SELECT DISTINCT session_id FROM session_message WHERE type='idle' AND time_created >= {since}) GROUP BY session_id) last ON m.session_id = last.session_id AND m.seq = last.s WHERE m.type='idle' AND m.time_created >= {since} AND m.time_created <= {now_ms} AND m.data LIKE '%provider.free-limit%' AND m.session_id NOT IN (SELECT id FROM session_v2 WHERE time_archived IS NOT NULL);"
     );
-    match query(&db, &sql) {
+    // Fallback without the session_v2 archive exclusion: if OpenCode's schema
+    // drifts (table renamed/removed in a newer build) the primary query fails
+    // and the guard would silently stop detecting stuck chats forever.
+    let fallback_sql = format!(
+        "SELECT m.session_id FROM session_message m JOIN (SELECT session_id, MAX(seq) AS s FROM session_message WHERE session_id IN (SELECT DISTINCT session_id FROM session_message WHERE type='idle' AND time_created >= {since}) GROUP BY session_id) last ON m.session_id = last.session_id AND m.seq = last.s WHERE m.type='idle' AND m.time_created >= {since} AND m.time_created <= {now_ms} AND m.data LIKE '%provider.free-limit%';"
+    );
+    let queried = match query(&db, &sql) {
+        Ok(out) => Ok(out),
+        Err(_) => query(&db, &fallback_sql),
+    };
+    match queried {
         Ok(out) => out
             .lines()
             .map(|l| l.split('|').next().unwrap_or("").trim().to_string())
@@ -472,7 +540,11 @@ SELECT changes();";
 fn drafts_candidates() -> Vec<PathBuf> {
     let mut out = Vec::new();
     if let Ok(a) = std::env::var("APPDATA") {
-        out.push(PathBuf::from(&a).join("ai.opencode.desktop").join("drafts.sqlite"));
+        out.push(
+            PathBuf::from(&a)
+                .join("ai.opencode.desktop")
+                .join("drafts.sqlite"),
+        );
     }
     if let Ok(h) = std::env::var("USERPROFILE").or_else(|_| std::env::var("HOME")) {
         out.push(
@@ -528,7 +600,9 @@ pub fn find_opencode_exe() -> Option<PathBuf> {
     if let Ok(l) = std::env::var("LOCALAPPDATA") {
         // Desktop install (current builds put the CLI next to the desktop exe).
         for base in [
-            PathBuf::from(&l).join("Programs").join("ai.opencode.desktop"),
+            PathBuf::from(&l)
+                .join("Programs")
+                .join("ai.opencode.desktop"),
             PathBuf::from(&l).join("Programs").join("opencode"),
             PathBuf::from(&l).join("opencode"),
         ] {
@@ -554,8 +628,18 @@ pub fn find_opencode_exe() -> Option<PathBuf> {
         }
     }
     if let Ok(h) = std::env::var("USERPROFILE").or_else(|_| std::env::var("HOME")) {
-        candidates.push(PathBuf::from(&h).join(".opencode").join("bin").join("opencode.exe"));
-        candidates.push(PathBuf::from(&h).join(".bun").join("bin").join("opencode.exe"));
+        candidates.push(
+            PathBuf::from(&h)
+                .join(".opencode")
+                .join("bin")
+                .join("opencode.exe"),
+        );
+        candidates.push(
+            PathBuf::from(&h)
+                .join(".bun")
+                .join("bin")
+                .join("opencode.exe"),
+        );
     }
     if let Ok(a) = std::env::var("APPDATA") {
         candidates.push(PathBuf::from(&a).join("npm").join("opencode.cmd"));
@@ -609,7 +693,10 @@ mod tests {
     use super::*;
 
     fn temp_db(tag: &str) -> PathBuf {
-        let p = std::env::temp_dir().join(format!("agenthop-db-test-{}-{tag}.sqlite", std::process::id()));
+        let p = std::env::temp_dir().join(format!(
+            "agenthop-db-test-{}-{tag}.sqlite",
+            std::process::id()
+        ));
         for suffix in ["", "-wal", "-shm", "-journal"] {
             let _ = std::fs::remove_file(format!("{}{suffix}", p.display()));
         }
@@ -639,7 +726,10 @@ mod tests {
         assert!(created.is_ok(), "create failed: {:?}", created.err());
 
         let rows = winsqlite::run(&db, "SELECT key FROM state ORDER BY key;", true).unwrap();
-        assert_eq!(rows, "free-limit\ngo-upsell\nother\nquota_exceeded_x\ntheme\n");
+        assert_eq!(
+            rows,
+            "free-limit\ngo-upsell\nother\nquota_exceeded_x\ntheme\n"
+        );
 
         // Same DELETE + SELECT changes() pair the guard uses.
         // Removed: free-limit, go-upsell, quota_exceeded_x (3 rows).
@@ -660,8 +750,16 @@ mod tests {
         let _ = std::fs::create_dir_all(&dir);
         let db = dir.join("قاعدة.sqlite");
         let _ = std::fs::remove_file(&db);
-        assert!(winsqlite::run(&db, "CREATE TABLE t(a TEXT); INSERT INTO t VALUES ('مرحبا');", false).is_ok());
-        assert_eq!(winsqlite::run(&db, "SELECT a FROM t;", true).unwrap(), "مرحبا\n");
+        assert!(winsqlite::run(
+            &db,
+            "CREATE TABLE t(a TEXT); INSERT INTO t VALUES ('مرحبا');",
+            false
+        )
+        .is_ok());
+        assert_eq!(
+            winsqlite::run(&db, "SELECT a FROM t;", true).unwrap(),
+            "مرحبا\n"
+        );
         // A readonly handle must refuse writes.
         assert!(winsqlite::run(&db, "INSERT INTO t VALUES ('x');", true).is_err());
         cleanup(&db);
@@ -671,6 +769,16 @@ mod tests {
     #[test]
     fn backend_is_selected() {
         // Every supported Windows 10/11 has at least one usable backend.
-        assert_ne!(sqlite_backend_name().starts_with("NONE"), true, "no sqlite backend found");
+        assert_ne!(
+            sqlite_backend_name().starts_with("NONE"),
+            true,
+            "no sqlite backend found"
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn winsqlite_uses_absolute_system_paths_only() {
+        assert!(winsqlite::dll_candidates_are_absolute());
     }
 }

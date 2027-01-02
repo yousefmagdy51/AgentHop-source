@@ -3,6 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="agenthop-token" content="__AGENTHOP_TOKEN__">
 <title>AgentHop — Dashboard</title>
 <style>
   :root{
@@ -113,6 +114,7 @@
       <p class="ar" lang="ar">الـVPN هنا هو Cloudflare WARP — هو اللي بيغيّر عنوان الإنترنت بتاعك لعنوان جديد عشان الحد المجاني يتجدّد، ومن غيره الجارد مش هيقدر يجدّد. البرنامج بيتأكد لوحده إن الخدمة شغالة والتسجيل موجود والاتصال تمام وبورت الخروج مفتوح، ولو أي حاجة وقعت بيصلّحها بنفسه. زرار «Ensure VPN» بيجبره يتأكد ويتصل حالًا.</p>
       <p class="hint">The VPN (Cloudflare WARP) is required for hopping. Live health below; “Ensure VPN” repairs service, registration, tunnel and SOCKS port.</p>
       <dl class="kv">
+        <dt>VPN state</dt><dd id="vpn-state">…</dd>
         <dt>WARP client</dt><dd id="vpn-cli">…</dd>
         <dt>Windows service</dt><dd id="vpn-svc">…</dd>
         <dt>Tunnel</dt><dd id="vpn-tunnel">…</dd>
@@ -166,11 +168,17 @@
       <div class="row"><button class="btn" id="btn-copy-env" title="انسخ أسطر الربط دي والصقها في الترمينال قبل تشغيل البرنامج">Copy snippet</button></div>
     </section>
   </div>
-  <footer>AgentHop v0.4.1 · loopback only · never modifies agent chats or history</footer>
+  <footer>AgentHop v0.5.0 · loopback only · CSRF protected · fail-closed routing · read-only DB monitor</footer>
   <p class="ar" lang="ar" style="text-align:center">البرنامج شغال على جهازك بس ومحدش من بره يقدر يتصل بيه، وبيشتغل في الخلفية من غير ما يعدّل أي شات أو تاريخ محادثات عندك.</p>
 </main>
 <script>
 const $ = id => document.getElementById(id);
+const TOKEN = (document.querySelector('meta[name="agenthop-token"]') || {}).content || '';
+const postJson = (url, body) => fetch(url, {
+  method: 'POST',
+  headers: {'Content-Type': 'application/json', 'X-AgentHop-Token': TOKEN},
+  body: JSON.stringify(body || {})
+});
 let cfg = null, shell = 'powershell';
 const snippets = () => {
   const h = 'http://' + cfg.listen, s = 'socks5://' + cfg.socks_listen, n = 'localhost,127.0.0.1,::1';
@@ -194,7 +202,7 @@ async function loadStatus(){
     `<tr><td>${esc(l.name)}</td><td>${esc(l.kind)}</td><td>${esc(l.addr) || '—'}${l.username ? ' (auth)' : ''}</td>
      <td><span class="badge idle" id="probe-${esc(l.name)}">not probed</span></td></tr>`).join('');
   $('routes').innerHTML = cfg.routes.length
-    ? cfg.routes.map(r => `<dt>${esc(r.pattern)}</dt><dd>→ ${esc(r.lane)}</dd>`).join('')
+    ? cfg.routes.map(r => `<dt>${esc(r.pattern)}</dt><dd>→ ${esc(r.lane)} <span class="badge ${r.policy==='fail-closed'?'ok':'idle'}">${esc(r.policy||'fail-closed')}</span></dd>`).join('')
     : '<dt>routes</dt><dd>none — default lane for everything</dd>';
   renderEnv();
 }
@@ -211,6 +219,7 @@ async function probe(){
 const esc = s => String(s).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 const badge = (ok, yes, no) => ok ? `<span class="badge ok">${yes}</span>` : `<span class="badge bad">${no}</span>`;
 function renderVpn(v){
+  $('vpn-state').innerHTML = badge(v.ok, esc(v.state || 'VPN_CONNECTED'), esc(v.state || 'VPN_UNAVAILABLE'));
   $('vpn-cli').innerHTML = badge(v.cli_found, 'found', 'missing');
   $('vpn-svc').innerHTML = badge(v.service_running, 'running', 'stopped');
   $('vpn-tunnel').innerHTML = badge(v.connected, 'connected', 'disconnected');
@@ -249,12 +258,12 @@ $('btn-copy-env').onclick = () => navigator.clipboard.writeText(snippets());
 $('btn-probe').onclick = probe;
 $('btn-hop').onclick = async () => {
   if(!confirm('Rotate the WARP egress address now?')) return;
-  await fetch('/api/hop', {method:'POST'}); pollEvents();
+  await postJson('/api/hop', {}); pollEvents();
 };
 $('btn-vpn').onclick = async () => {
   const b = $('btn-vpn'); b.disabled = true; $('vpn-msg').textContent = 'Checking and repairing VPN…';
   try{
-    const r = await (await fetch('/api/vpn', {method:'POST'})).json();
+    const r = await (await postJson('/api/vpn', {})).json();
     $('vpn-msg').textContent = r.ok ? 'VPN ready ✓' : ('VPN problem: ' + r.message);
     if(r.status) renderVpn(r.status);
     pollEvents();
@@ -262,8 +271,7 @@ $('btn-vpn').onclick = async () => {
   finally{ b.disabled = false; }
 };
 $('guard-toggle').onchange = async e => {
-  const r = await (await fetch('/api/guard', {method:'POST', headers:{'Content-Type':'application/json'},
-    body: JSON.stringify({enabled: e.target.checked})})).json();
+  const r = await (await postJson('/api/guard', {enabled: e.target.checked})).json();
   e.target.checked = !!r.guard_on;
 };
 loadStatus().then(probe);
